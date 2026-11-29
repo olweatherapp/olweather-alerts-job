@@ -10,7 +10,7 @@ What this adds is only size reduction so a phone can read it: zone polygons are 
 once, rings are simplified (Douglas-Peucker, about 2 km) and rounded to 0.01 degree, holes are dropped, long texts are cut.
 
 Schema 'olweather.alerts-compact.v1':
-  {schema, generatedAt, sources:{name:{ok,count}}, shapes:[ [ring,...] ], alerts:[{id,src,issuer,event,kind,sev,urgency,certainty,onset,ends,area,summary,url,shapes:[index,...],point}]}
+  {schema, generatedAt, sources:{name:{ok,count,fetchedAt?,lastOkAt?,stale?,unavailable?}}, shapes:[ [ring,...] ], alerts:[{id,src,issuer,event,kind,sev,urgency,certainty,onset,ends,area,summary,url,shapes:[index,...],point}]}
   ring = [[lon,lat],...] (exterior only); sev 0 Unknown, 1 Minor, 2 Moderate, 3 Severe, 4 Extreme.
 """
 import argparse, hashlib, json, math, pathlib, sys, time, urllib.request
@@ -91,8 +91,16 @@ def compact(state):
             'onset': a.get('onset'), 'ends': a.get('ends'), 'area': (a.get('area') or '')[:MAX_AREA],
             'summary': (a.get('summary') or a.get('headline') or '').replace('\n', ' ')[:MAX_SUMMARY], 'url': a.get('url'),
             'shapes': idx, 'point': point if point and len(point) == 2 else None,
+            **({'stale': True} if a.get('stale') else {}),
         })
-    srcs = {k: {'ok': bool(v.get('ok', True)), 'count': v.get('count')} for k, v in (state.get('sources') or {}).items()}
+    # Each source says whether it was read this run, when, and whether its alerts are carried over from an earlier good run (stale).
+    srcs = {}
+    for k, v in (state.get('sources') or {}).items():
+        entry = {'ok': bool(v.get('ok', True)), 'count': v.get('count')}
+        for field in ('fetchedAt', 'lastOkAt', 'stale', 'unavailable'):
+            if v.get(field) is not None:
+                entry[field] = v[field]
+        srcs[k] = entry
     return {'schema': 'olweather.alerts-compact.v1', 'generatedAt': state.get('fetchedAt') or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'sources': srcs, 'shapes': shapes, 'alerts': alerts}
 

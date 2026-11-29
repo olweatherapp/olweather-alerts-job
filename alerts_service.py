@@ -1,4 +1,5 @@
-"""Official alerts for the EarthLens preview: NOAA/NWS (US), MET Norway MetAlerts, and India's SACHET (through OLWeather's own Worker).
+"""Official alerts for the EarthLens preview: NOAA/NWS (US), MET Norway MetAlerts, India's SACHET (through OLWeather's own Worker), and the
+national authorities of Canada (ECCC), Sweden (SMHI) and Hong Kong (Hong Kong Observatory).
 
 Normalises all three into one list. Nothing is drawn or guessed here: an alert has a shape only when its issuer supplied one
 (NWS polygon, NWS forecast-zone polygons fetched from api.weather.gov, MET Norway polygon). SACHET's live feed gives only a centre
@@ -18,6 +19,13 @@ UA = _os.environ.get('ALERTS_USER_AGENT', 'OLWeather-alerts/1.0 (+https://olweat
 NWS_ACTIVE = 'https://api.weather.gov/alerts/active?status=actual&message_type=alert,update'
 METNO_CURRENT = 'https://api.met.no/weatherapi/metalerts/2.0/current.json'
 SACHET_WORKER = 'https://olweather-rc2.olweather-app.workers.dev/api/v1/alerts/sachet'
+ECCC_ALERTS = 'https://api.weather.gc.ca/collections/weather-alerts/items?f=json&limit=1000'
+SMHI_WARNINGS = 'https://opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json'
+HKO_WARNSUM = 'https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=en'
+HKO_WARNINFO = 'https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warningInfo&lang=en'
+# When one source cannot be read in a run, its last good alerts are kept for this long (and never past their own end time), marked stale.
+CARRY_SECONDS = 30 * 60
+HK_POINT = [114.17, 22.32]   # Hong Kong warns the whole territory and publishes no shape: the map shows one marker for it.
 SACHET_BASE = 'https://sachet.ndma.gov.in/cap_public_website/'
 SACHET_TTL = 6 * 3600
 DISTRICTS_FILE = Path(__file__).resolve().parent / 'india-districts.json'
@@ -280,6 +288,127 @@ def district_shape(codes, districts):
 
 
 # ---------------------------------------------------------------- service
+# ---------------------------------------------------------------- national authorities (Canada, Sweden, Hong Kong)
+# Licences read 2026-11-29: ECCC (Data Services End-use Licence v2.1, commercial use allowed), SMHI (warnings: free incl. commercial, unchanged,
+# source named), Hong Kong Observatory (DATA.GOV.HK terms: commercial use with source credit). Text is carried as the authority published it.
+ENDED = {'ended', 'cancelled', 'canceled', 'expired'}
+NOT_FOR_USERS = re.compile(r'\b(test|exercise|draft)\b', re.I)
+
+
+def eccc_severity(alert_type, colour):
+    t, c = (alert_type or '').lower(), (colour or '').lower()
+    if t == 'warning':
+        return 'Extreme' if c == 'red' else 'Severe'
+    if t == 'watch':
+        return 'Moderate'
+    if t == 'advisory':
+        return 'Moderate' if c in ('orange', 'red') else 'Minor'
+    if t == 'statement':
+        return 'Minor'
+    return 'Unknown'
+
+
+def normalize_eccc(features):
+    """One alert per ECCC bulletin: the features of one bulletin (same wording and timing) are one warning that covers all its areas."""
+    groups = {}
+    for f in features:
+        if not isinstance(f, dict):
+            continue
+        p = f.get('properties') or {}
+        fid, name = str(f.get('id') or p.get('feature_id') or ''), p.get('alert_name_en')
+        if not fid or not name or name == 'None':
+            continue
+        atype, status = str(p.get('alert_type') or '').lower(), str(p.get('status_en') or '').lower()
+        if atype in ENDED or status in ENDED or NOT_FOR_USERS.search(status + ' ' + str(name)):
+            continue
+        key = (fid.split('_')[0], atype, status, p.get('expiration_datetime'), p.get('alert_text_en'))
+        groups.setdefault(key, []).append(f)
+    out, per_bulletin = [], {}
+    for key, feats in groups.items():
+        p = feats[0].get('properties') or {}
+        polys, areas = [], []
+        for f in feats:
+            polys += polygons_of(f.get('geometry'))
+            area = (f.get('properties') or {}).get('feature_name_en')
+            if area and area not in areas:
+                areas.append(area)
+        bulletin = key[0]
+        n = per_bulletin[bulletin] = per_bulletin.get(bulletin, 0) + 1
+        text = str(p.get('alert_text_en') or '').strip().replace('\n', ' ')
+        colour = p.get('risk_colour_en')
+        out.append({
+            'id': 'eccc:' + bulletin + ('' if n == 1 else ':' + str(n)), 'source': 'ECCC', 'issuer': 'Environment and Climate Change Canada',
+            'event': str(p.get('alert_name_en')), 'kind': hazard_kind('ECCC', p.get('alert_name_en')), 'severity': eccc_severity(p.get('alert_type'), colour),
+            'urgency': 'Unknown', 'certainty': 'Unknown', 'onset': _iso(p.get('validity_datetime')), 'ends': _iso(p.get('expiration_datetime')),
+            'headline': p.get('alert_name_en'), 'area': '; '.join(areas), 'summary': text[:420], 'instruction': None, 'url': 'https://weather.gc.ca/',
+            'polygons': polys, 'zoneIds': [], 'zonesTotal': 0, 'point': None, 'shape': 'official' if polys else 'none', 'level': str(colour).lower() if colour else None,
+        })
+    return out
+
+
+SMHI_SEVERITY = {'MESSAGE': 'Minor', 'YELLOW': 'Moderate', 'ORANGE': 'Severe', 'RED': 'Extreme'}
+
+
+def normalize_smhi(warnings):
+    out = []
+    for w in warnings:
+        if not isinstance(w, dict):
+            continue
+        event = w.get('event') or {}
+        for a in w.get('warningAreas') or []:
+            if not isinstance(a, dict) or a.get('id') is None:
+                continue
+            level = (a.get('warningLevel') or {}).get('code')
+            desc = a.get('eventDescription') or {}
+            name = desc.get('en') or event.get('en') or desc.get('sv') or event.get('sv') or 'Warning'
+            polys = polygons_of(((a.get('area') or {}).get('geometry')))
+            names = [x.get('en') or x.get('sv') for x in (a.get('affectedAreas') or []) if isinstance(x, dict)]
+            text = ''
+            for d in (a.get('descriptions') or w.get('descriptions') or []):
+                if isinstance(d, dict) and (d.get('text') or {}).get('en'):
+                    text = str(d['text']['en']).strip().replace('\n', ' ')
+                    break
+            out.append({
+                'id': 'smhi:' + str(a['id']), 'source': 'SMHI', 'issuer': 'SMHI (Swedish Meteorological and Hydrological Institute)', 'event': str(name),
+                'kind': hazard_kind('SMHI', name), 'severity': SMHI_SEVERITY.get(str(level).upper(), 'Unknown'), 'urgency': 'Unknown', 'certainty': 'Unknown',
+                'onset': _iso(a.get('approximateStart')), 'ends': _iso(a.get('approximateEnd')), 'headline': str(name),
+                'area': '; '.join(n for n in names if n) or ((a.get('areaName') or {}).get('sv') or ''), 'summary': text[:420], 'instruction': None,
+                'url': 'https://www.smhi.se/', 'polygons': polys, 'zoneIds': [], 'zonesTotal': 0, 'point': None,
+                'shape': 'official' if polys else 'none', 'level': str(level).lower() if level else None,
+            })
+    return out
+
+
+HKO_SEVERITY = {'WRAINA': 'Moderate', 'WRAINR': 'Severe', 'WRAINB': 'Extreme', 'TC1': 'Minor', 'TC3': 'Moderate', 'TC8NE': 'Severe', 'TC8NW': 'Severe',
+                'TC8SE': 'Severe', 'TC8SW': 'Severe', 'TC9': 'Extreme', 'TC10': 'Extreme', 'WFIREY': 'Moderate', 'WFIRER': 'Severe', 'WTS': 'Moderate',
+                'WHOT': 'Moderate', 'WCOLD': 'Moderate', 'WFROST': 'Moderate', 'WMSGNL': 'Moderate', 'WL': 'Moderate', 'WFNTSA': 'Moderate', 'WTMW': 'Extreme'}
+
+
+def normalize_hko(warnsum, warninfo):
+    """Hong Kong publishes one set of warnings for the whole territory and no shape: each is a single marker, labelled territory-wide."""
+    if not isinstance(warnsum, dict):
+        raise ValueError('HKO summary malformed')
+    details = {}
+    if isinstance(warninfo, dict):
+        for d in warninfo.get('details') or []:
+            if isinstance(d, dict) and d.get('warningStatementCode'):
+                details.setdefault(d['warningStatementCode'], []).extend(str(x) for x in (d.get('contents') or []) if str(x).strip())
+    out = []
+    for statement, e in warnsum.items():
+        if not isinstance(e, dict) or not e.get('name') or not e.get('code'):
+            raise ValueError('HKO warning malformed')
+        if str(e.get('actionCode') or 'ISSUE').upper() == 'CANCEL':
+            continue
+        out.append({
+            'id': 'hko:' + statement + ':' + str(e['code']), 'source': 'HKO', 'issuer': 'Hong Kong Observatory', 'event': str(e['name']),
+            'kind': hazard_kind('HKO', e['name']), 'severity': HKO_SEVERITY.get(str(e['code']).upper(), 'Unknown'), 'urgency': 'Unknown', 'certainty': 'Unknown',
+            'onset': _iso(e.get('issueTime')), 'ends': _iso(e.get('expireTime')), 'headline': str(e['name']), 'area': 'Hong Kong (territory-wide)',
+            'summary': ' '.join(details.get(statement, []))[:420], 'instruction': None, 'url': 'https://www.hko.gov.hk/', 'polygons': [], 'zoneIds': [],
+            'zonesTotal': 0, 'point': list(HK_POINT), 'shape': 'point', 'level': str(e.get('type') or '').lower() or None,
+        })
+    return out
+
+
 def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
     req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': accept})
     limit = 12 * 1024 * 1024
@@ -300,10 +429,12 @@ class AlertsService:
         self.failed = {}         # key -> epoch of last failure
         self.sachet = {}         # identifier -> {'t', 'cap', 'polys', 'from', 'districts'}
         self.state = {'fetchedAt': None, 'alerts': [], 'zones': {}, 'sources': {}}
+        self.last_good = {}      # source -> {'t': epoch, 'alerts': [...]}: the last run that read the source successfully
         self.stop_flag = threading.Event()
         self.thread = None
         self._load_cache()
         self._load_sachet_cache()
+        self._load_last_good()
 
     # --- cache
     def _load_cache(self):
@@ -321,6 +452,22 @@ class AlertsService:
             tmp = self.cache_dir / 'zones.json.tmp'
             tmp.write_text(json.dumps(self.zones, separators=(',', ':')), encoding='utf-8')
             tmp.replace(self.cache_dir / 'zones.json')
+        except OSError:
+            pass
+
+    def _load_last_good(self):
+        try:
+            data = json.loads((self.cache_dir / 'last-good.json').read_text(encoding='utf-8'))
+            self.last_good = {k: v for k, v in data.items() if isinstance(v, dict) and isinstance(v.get('alerts'), list) and isinstance(v.get('t'), (int, float))}
+        except (OSError, ValueError):
+            self.last_good = {}
+
+    def _save_last_good(self):
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_dir / 'last-good.json.tmp'
+            tmp.write_text(json.dumps(self.last_good, separators=(',', ':')), encoding='utf-8')
+            tmp.replace(self.cache_dir / 'last-good.json')
         except OSError:
             pass
 
@@ -365,6 +512,71 @@ class AlertsService:
             sources['SACHET'] = {'ok': True, 'count': len(items), 'ownShape': 0, 'fetchedAt': sac.get('fetchedAt')}
         except Exception as error:
             sources['SACHET'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        try:
+            ecc = self.fetch(ECCC_ALERTS, 40)
+            if not isinstance(ecc, dict) or not isinstance(ecc.get('features'), list):
+                raise ValueError('ECCC answer malformed')
+            matched = ecc.get('numberMatched')
+            if isinstance(matched, int) and matched > len(ecc['features']):
+                raise ValueError('ECCC feed incomplete')   # a partial list must never look like "no alerts"
+            items = normalize_eccc(ecc['features'])
+            alerts += items
+            sources['ECCC'] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+        except Exception as error:
+            sources['ECCC'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        try:
+            smhi = self.fetch(SMHI_WARNINGS, 40)
+            if not isinstance(smhi, list):
+                raise ValueError('SMHI answer malformed')
+            items = normalize_smhi(smhi)
+            alerts += items
+            sources['SMHI'] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+        except Exception as error:
+            sources['SMHI'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        try:
+            summary = self.fetch(HKO_WARNSUM, 30)
+            info = self.fetch(HKO_WARNINFO, 30)
+            items = normalize_hko(summary, info)
+            alerts += items
+            sources['HKO'] = {'ok': True, 'count': len(items), 'ownShape': 0}
+        except Exception as error:
+            sources['HKO'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        return alerts, sources
+
+    @staticmethod
+    def _iso_epoch(value):
+        try:
+            from datetime import datetime, timezone
+            return datetime.fromisoformat(str(value).replace('Z', '+00:00')).astimezone(timezone.utc).timestamp()
+        except (ValueError, TypeError):
+            return None
+
+    def carry_forward(self, alerts, sources, now=None):
+        """A source that could not be read this run is NOT "no alerts". Its last good alerts are kept for up to CARRY_SECONDS (never past their own
+        end time) and marked stale; after that it is reported unavailable and contributes nothing. A source that was read successfully replaces its
+        old alerts at once, so a warning the authority has cancelled disappears immediately."""
+        now = time.time() if now is None else now
+        by_source = {}
+        for a in alerts:
+            by_source.setdefault(a.get('source'), []).append(a)
+        stamp = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+        for name, info in sources.items():
+            if info.get('ok'):
+                self.last_good[name] = {'t': now, 'alerts': list(by_source.get(name, []))}
+                info['fetchedAt'] = stamp(now)
+                continue
+            prev = self.last_good.get(name)
+            if prev and now - prev['t'] <= CARRY_SECONDS:
+                keep = []
+                for a in prev['alerts']:
+                    end = self._iso_epoch(a.get('ends')) if a.get('ends') else None
+                    if end is not None and end <= now:
+                        continue
+                    keep.append(dict(a, stale=True))
+                alerts += keep
+                info.update({'stale': True, 'lastOkAt': stamp(prev['t']), 'count': len(keep)})
+            else:
+                info.update({'stale': False, 'unavailable': True, 'lastOkAt': stamp(prev['t']) if prev else None})
         return alerts, sources
 
     def _resolve_zones(self, alerts):
@@ -502,6 +714,7 @@ class AlertsService:
 
     def refresh(self):
         alerts, sources = self._collect()
+        alerts, sources = self.carry_forward(alerts, sources)
         self._last_alerts, self._last_sources = alerts, sources
         self.publish(alerts, sources)
         self._resolve_sachet(alerts)
@@ -509,6 +722,7 @@ class AlertsService:
         self._resolve_zones(alerts)
         self.publish(alerts, sources)
         self._save_cache()
+        self._save_last_good()
 
     def _loop(self):
         while not self.stop_flag.is_set():
