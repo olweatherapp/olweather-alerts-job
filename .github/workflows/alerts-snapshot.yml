@@ -36,13 +36,13 @@ jobs:
           restore-keys: alerts-cache-
       - name: Run the tests (nothing is written if they fail)
         run: python alerts-national-tests.py
-      - name: Build both files (NOAA, MET Norway, SACHET, Canada, Sweden, Hong Kong)
+      - name: Build both files (NOAA, MET Norway, SACHET, Canada, Sweden, Hong Kong, Germany, Ireland)
         env:
           ALERTS_USER_AGENT: OLWeather-alerts/1.0 (+https://olweather.com/contact)
-        run: python alerts-snapshot-build.py --out alerts-compact.json --out-full alerts-full.json
+        run: python alerts-snapshot-build.py --out alerts-compact.json --out-full alerts-full.json --out-de alerts-de.json
       - name: Write to Cloudflare KV (only what changed)
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_KV: ${{ secrets.EARTHLENS_KV_NAMESPACE_ID }}
-        run: python alerts-kv-write.py --compact alerts-compact.json --full alerts-full.json --state alerts-cache/kv-last-write.json
+        run: python alerts-kv-write.py --compact alerts-compact.json --full alerts-full.jso
