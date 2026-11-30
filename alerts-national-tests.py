@@ -3,7 +3,7 @@
 Run:  python alerts-national-tests.py     (no network: every feed is a fixture saved on 2026-11-29 or a synthetic case, labelled as such)
 The workflow runs this before it builds, so a broken change can never write a file.
 """
-import importlib.util, json, pathlib, sys, tempfile, time, unittest, urllib.error
+import calendar, importlib.util, json, pathlib, sys, tempfile, time, unittest, unittest.mock, urllib.error
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -23,6 +23,19 @@ FIX = HERE / 'fixtures'
 ECCC = json.loads((FIX / 'eccc_weather_alerts_2026-11-29.json').read_text(encoding='utf-8'))
 SMHI = json.loads((FIX / 'smhi_warnings_2026-11-29.json').read_text(encoding='utf-8'))
 HKO = json.loads((FIX / 'hko_warnings_2026-11-29.json').read_text(encoding='utf-8'))
+DWD_ZIP_DE = (FIX / 'dwd_district_DE_2026-11-30.zip').read_bytes()
+DWD_ZIP_EN = (FIX / 'dwd_district_EN_2026-11-30.zip').read_bytes()
+IE_RAIN = (FIX / 'met_eireann_warning_IRELAND_2026-11-30.json').read_bytes()   # real answer, 2026-11-30 about 15:05 UTC
+IE_ALL = (FIX / 'met_eireann_warning_ALL_2026-11-30.json').read_bytes()
+
+# The German and Irish fixtures were saved on 2026-11-30 about 15:05 UTC; the job's clock is fixed there so their expiry and freshness rules are testable.
+NOW_TS = calendar.timegm(time.strptime('2026-11-30T15:10:00', '%Y-%m-%dT%H:%M:%S'))
+svc._clock = lambda: NOW_TS
+DWD_LAST_MODIFIED = 'Mon, 30 Nov 2026 15:02:57 GMT'
+
+
+def raw_answer(body, headers=None):
+    return {'body': body, 'headers': headers or {}}
 
 
 def fake_fetch(overrides=None):
@@ -30,6 +43,12 @@ def fake_fetch(overrides=None):
     overrides = overrides or {}
 
     def fetch(url, timeout=40, *a, **k):
+        if url == svc.de_ie.DWD_ZIP_DE and url not in overrides:
+            return raw_answer(DWD_ZIP_DE, {'last-modified': DWD_LAST_MODIFIED})
+        if url == svc.de_ie.DWD_ZIP_EN and url not in overrides:
+            return raw_answer(DWD_ZIP_EN, {'last-modified': DWD_LAST_MODIFIED})
+        if url == svc.de_ie.MEIE_WARNINGS and url not in overrides:
+            return raw_answer(IE_RAIN, {'age': '120'})
         for prefix, value in overrides.items():
             if url.startswith(prefix):
                 if isinstance(value, Exception):
@@ -129,12 +148,12 @@ class Collect(unittest.TestCase):
     def service(self, fetch, tmp):
         return svc.AlertsService(pathlib.Path(tmp), fetch=fetch)
 
-    def test_all_three_new_sources_are_read(self):
+    def test_all_five_national_sources_are_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             alerts, sources = self.service(fake_fetch(), tmp)._collect()
-            for name in ('ECCC', 'SMHI', 'HKO'):
+            for name in ('ECCC', 'SMHI', 'HKO', 'DWD', 'Met Éireann'):
                 self.assertTrue(sources[name]['ok'], name)
-            self.assertEqual({a['source'] for a in alerts}, {'ECCC', 'SMHI', 'HKO'})
+            self.assertEqual({a['source'] for a in alerts}, {'ECCC', 'SMHI', 'HKO', 'DWD', 'Met Éireann'})
 
     def test_a_partial_or_malformed_answer_is_a_failure_not_an_all_clear(self):
         partial = dict(ECCC, numberMatched=500)
@@ -225,6 +244,399 @@ class Snapshot(unittest.TestCase):
         van = next(a for a in out['alerts'] if a['src'] == 'ECCC' and a['event'] == 'coastal flooding statement')
         self.assertTrue(van['shapes'])
         self.assertEqual(len(van['area'].split('; ')) >= 1, True)
+
+
+def dwd_xml(zip_bytes):
+    import zipfile, io
+    z = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    return [z.read(n).decode('utf-8') for n in z.namelist()]
+
+
+def tag(xml, name):
+    import re
+    m = re.search('<%s>([\\s\\S]*?)</%s>' % (name, name), xml)
+    return m.group(1) if m else None
+
+
+def point_in_ring(lon, lat, ring):
+    inside = False
+    for i in range(len(ring)):
+        (x1, y1), (x2, y2) = ring[i - 1], ring[i]
+        if (y1 > lat) != (y2 > lat) and lon < (x2 - x1) * (lat - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+class Dwd(unittest.TestCase):
+    """Germany (DWD). Real batch of 2026-11-30 (7 of the 22 warnings of that moment) and synthetic cases, labelled as such."""
+
+    def alerts(self):
+        return svc.de_ie.normalize_dwd(dwd_xml(DWD_ZIP_DE), dwd_xml(DWD_ZIP_EN), svc.simplify, NOW_TS)
+
+    def test_real_batch_is_read_with_areas_and_outlines(self):
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 7)
+        for a in alerts:
+            self.assertEqual(a['source'], 'DWD')
+            self.assertTrue(a['polygons'])
+            self.assertEqual(a['shape'], 'official')
+            self.assertTrue(a['area'])
+
+    def test_wording_times_and_levels_are_carried_unchanged_with_the_german_original_beside_the_english(self):
+        files = dwd_xml(DWD_ZIP_DE)
+        english = dwd_xml(DWD_ZIP_EN)
+        a = next(x for x in self.alerts() if x['id'].endswith('971b4fff-a914-4e52-8ab9-6baa2a6bb766'))
+        de = next(x for x in files if '971b4fff' in tag(x, 'identifier'))
+        en = next(x for x in english if '971b4fff' in tag(x, 'identifier'))
+        self.assertEqual(a['headline'], tag(en, 'headline'))
+        self.assertEqual(a['summary'], tag(en, 'description'))
+        self.assertEqual(a['instruction'], tag(en, 'instruction'))
+        self.assertEqual(a['native']['headline'], tag(de, 'headline'))
+        self.assertEqual(a['native']['summary'], tag(de, 'description'))
+        self.assertEqual(a['native']['instruction'], tag(de, 'instruction'))
+        self.assertEqual(a['severity'], 'Moderate')
+        self.assertEqual(a['certainty'], tag(de, 'certainty'))
+        self.assertEqual(a['urgency'], tag(de, 'urgency'))
+        self.assertEqual(a['ends'], '2026-11-30T19:00:00Z')            # 20:00 +01:00
+        self.assertEqual(a['onset'], svc.de_ie._utc(tag(de, 'onset')))
+        self.assertEqual(a['issued'], svc.de_ie._utc(tag(de, 'sent')))
+        self.assertEqual(len(a['area'].split('; ')), 8)
+        self.assertTrue(a['verbatim'])
+
+    def test_source_credit_and_geodata_credit_travel_with_every_warning(self):
+        for a in self.alerts():
+            self.assertEqual(a['credit'], 'Quelle: Deutscher Wetterdienst / Source: Deutscher Wetterdienst')
+            self.assertIn('GeoBasis-DE / BKG 2021 (Daten modifiziert)', a['geoCredit'])
+            self.assertEqual(a['licence'], 'CC BY 4.0')
+
+    def test_an_open_ended_warning_stays_open_and_an_expired_one_is_dropped(self):
+        gusts = next(a for a in self.alerts() if a['native']['event'] == 'BÖEN')
+        self.assertIsNone(gusts['ends'])
+        later = svc.de_ie.normalize_dwd(dwd_xml(DWD_ZIP_DE), dwd_xml(DWD_ZIP_EN), svc.simplify, NOW_TS + 3 * 86400)
+        self.assertTrue(any(a['native']['event'] == 'BÖEN' for a in later))     # still in the batch, so still shown
+        self.assertEqual([a for a in later if a['ends'] and svc.de_ie._epoch(a['ends']) <= NOW_TS + 3 * 86400], [])
+        self.assertLess(len(later), 7)
+
+    def test_outlines_cover_the_districts_they_name(self):
+        a = next(x for x in self.alerts() if x['id'].endswith('971b4fff-a914-4e52-8ab9-6baa2a6bb766'))
+        lons = [p[0] for poly in a['polygons'] for p in poly[0]]
+        lats = [p[1] for poly in a['polygons'] for p in poly[0]]
+        self.assertTrue(5.0 < min(lons) and max(lons) < 16.0 and 47.0 < min(lats) and max(lats) < 55.5)
+
+    def test_tests_exercises_cancellations_and_replaced_messages_are_left_out(self):
+        de = dwd_xml(DWD_ZIP_DE)
+        for status in ('Test', 'Exercise'):
+            changed = [x.replace('<status>Actual</status>', '<status>%s</status>' % status) for x in de]
+            self.assertEqual(svc.de_ie.normalize_dwd(changed, [], svc.simplify, NOW_TS), [])
+        cancelled = [x.replace('<msgType>Alert</msgType>', '<msgType>Cancel</msgType>').replace('<msgType>Update</msgType>', '<msgType>Cancel</msgType>') for x in de]
+        self.assertEqual(svc.de_ie.normalize_dwd(cancelled, [], svc.simplify, NOW_TS), [])
+        update = next(x for x in de if '<msgType>Update</msgType>' in x)
+        old_id = tag(update, 'references').split(',')[1]
+        older = update.replace(tag(update, 'identifier'), old_id).replace('<msgType>Update</msgType>', '<msgType>Alert</msgType>')
+        replaced = svc.de_ie.normalize_dwd([older, update], [], svc.simplify, NOW_TS)
+        self.assertEqual(len(replaced), 1)
+
+    def test_malformed_input_raises_instead_of_looking_like_no_warnings(self):
+        for bad in (['not xml'], ['<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>x</identifier></alert>'],
+                    ['<!DOCTYPE a [<!ENTITY e "x">]><alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>&e;</identifier></alert>']):
+            with self.assertRaises(ValueError):
+                svc.de_ie.normalize_dwd(bad, [], svc.simplify, NOW_TS)
+        for bad_ring in ('47.0,12.0 abc,13.0 48.0,13.0', '97.0,12.0 47.0,13.0 48.0,13.0', '47.0,12.0 47.0,13.0'):
+            with self.assertRaises(ValueError):
+                svc.de_ie.ring_from_cap_polygon(bad_ring)
+        self.assertEqual(svc.de_ie.ring_from_cap_polygon('47.0,12.0 47.0,13.0 48.0,13.0 47.0,12.0 47.0,12.0'), [(12.0, 47.0), (13.0, 47.0), (13.0, 48.0), (12.0, 47.0)])
+
+    def test_an_empty_batch_is_a_real_all_clear_but_a_bad_download_is_a_failure(self):
+        import zipfile, io
+        buffer = io.BytesIO()
+        zipfile.ZipFile(buffer, 'w').close()
+        empty = raw_answer(buffer.getvalue(), {'last-modified': DWD_LAST_MODIFIED})
+        self.assertEqual(svc.de_ie.dwd_alerts(lambda *a: empty, svc.simplify, NOW_TS), [])
+        for answer in (raw_answer(b'<html>maintenance</html>', {'last-modified': DWD_LAST_MODIFIED}), raw_answer(DWD_ZIP_DE[:4000], {'last-modified': DWD_LAST_MODIFIED}), {'oops': 1}):
+            with self.assertRaises(ValueError):
+                svc.de_ie.dwd_alerts(lambda *a, r=answer: r, svc.simplify, NOW_TS)
+
+    def test_a_batch_older_than_30_minutes_or_without_a_date_is_not_trusted(self):
+        def fetch(modified):
+            return lambda url, *a: raw_answer(DWD_ZIP_DE if url.endswith('_DE.zip') else DWD_ZIP_EN, {'last-modified': modified} if modified else {})
+        with self.assertRaisesRegex(ValueError, 'older than 30 minutes'):
+            svc.de_ie.dwd_alerts(fetch('Mon, 30 Nov 2026 14:30:00 GMT'), svc.simplify, NOW_TS)
+        with self.assertRaisesRegex(ValueError, 'does not say'):
+            svc.de_ie.dwd_alerts(fetch(None), svc.simplify, NOW_TS)
+        with self.assertRaisesRegex(ValueError, 'does not say'):
+            svc.de_ie.dwd_alerts(fetch('not a date'), svc.simplify, NOW_TS)
+        self.assertEqual(len(svc.de_ie.dwd_alerts(fetch('Mon, 30 Nov 2026 14:41:00 GMT'), svc.simplify, NOW_TS)), 7)
+
+    def test_a_zip_bomb_is_refused_before_it_is_inflated(self):
+        import zipfile, io
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('big.xml', '<a>' + 'x' * 5_000_000 + '</a>')
+        with self.assertRaisesRegex(ValueError, 'too large'):
+            svc.de_ie._read_zip(buffer.getvalue())
+
+
+class MetEireann(unittest.TestCase):
+    """Ireland (Met Eireann). Real answers of 2026-11-30 about 15:05 UTC and synthetic cases, labelled as such."""
+
+    def setUp(self):
+        self.counties = svc.de_ie.load_ie_counties()
+        self.rows = json.loads(IE_RAIN)
+
+    def alerts(self, rows=None, now=NOW_TS):
+        return svc.de_ie.normalize_met_eireann(self.rows if rows is None else rows, self.counties, now)
+
+    def test_the_live_rain_warning_has_its_counties_and_wording_unchanged(self):
+        a = self.alerts()[0]
+        raw = self.rows[0]
+        self.assertEqual(a['source'], 'Met Éireann')
+        self.assertEqual(a['event'], raw['headline'])
+        self.assertEqual(a['headline'], 'Status Yellow - Rain warning for Cork, Galway, Kerry')
+        self.assertEqual(a['area'], 'Cork; Galway; Kerry')
+        self.assertEqual(a['severity'], 'Moderate')
+        self.assertEqual(a['certainty'], 'Likely')
+        self.assertEqual(a['onset'], '2026-12-01T00:00:00Z')
+        self.assertEqual(a['ends'], '2026-12-01T14:00:00Z')
+        self.assertEqual(a['issued'], '2026-11-30T08:58:26Z')
+        self.assertEqual(a['summary'], 'Persistent rain, turning heavy at times.\n\nBe aware of potential impacts:\n• Difficult travelling conditions\n• Localised flooding\n• Outdoor events impacted')
+        self.assertEqual(a['shape'], 'regions')
+        self.assertTrue(a['polygons'])
+        self.assertTrue(a['verbatim'])
+
+    def test_the_credit_names_met_eireann_the_licence_and_the_county_outlines(self):
+        a = self.alerts()[0]
+        self.assertIn('Copyright Met Éireann', a['credit'])
+        self.assertIn('met.ie', a['credit'])
+        self.assertIn('CC BY 4.0', a['credit'])
+        self.assertIn('Tailte Éireann', a['geoCredit'])
+        self.assertIn('Met-%C3%89ireann-Open-Data-Custom-Licence_Final.odt', a['licence'])
+
+    def test_the_outlines_are_the_named_counties(self):
+        a = self.alerts()[0]
+        def inside(lat, lon):
+            return any(point_in_ring(lon, lat, poly[0]) for poly in a['polygons'])
+        self.assertTrue(inside(51.8985, -8.4756))     # Cork
+        self.assertTrue(inside(53.2707, -9.0568))     # Galway
+        self.assertTrue(inside(52.1409, -10.2686))    # Dingle, Kerry
+        self.assertFalse(inside(53.3498, -6.2603))    # Dublin
+        self.assertFalse(inside(52.6638, -8.6267))    # Limerick
+
+    def test_expired_warnings_are_removed_at_once(self):
+        end = svc.de_ie._epoch('2026-12-01T14:00:00Z')
+        self.assertEqual(len(self.alerts(now=end - 1)), 1)
+        self.assertEqual(self.alerts(now=end), [])
+        self.assertEqual(self.alerts(now=end + 3600), [])
+
+    def test_a_marine_warning_has_no_shape_and_is_never_placed_on_land(self):
+        marine = [r for r in json.loads(IE_ALL) if all(code.startswith('EI8') for code in r['regions'])]
+        self.assertEqual(len(marine), 3)
+        for a in svc.de_ie.normalize_met_eireann(marine, self.counties, svc.de_ie._epoch('2026-11-30T15:10:00Z')):
+            self.assertEqual(a['polygons'], [])
+            self.assertEqual(a['shape'], 'none')
+            self.assertIsNone(a['point'])
+            self.assertEqual(a['area'], '')
+
+    def test_cancelled_is_left_out_and_an_empty_list_is_a_real_all_clear(self):
+        self.assertEqual(self.alerts([dict(self.rows[0], status='Cancelled')]), [])
+        self.assertEqual(self.alerts([]), [])
+
+    def test_malformed_input_raises_instead_of_looking_like_no_warnings(self):
+        for bad in ({'warnings': []}, None, ['x'], [dict(self.rows[0], expiry='soon')], [{k: v for k, v in self.rows[0].items() if k != 'capId'}],
+                    [dict(self.rows[0], regions=['EI04', ''])]):
+            with self.assertRaises(ValueError):
+                svc.de_ie.normalize_met_eireann(bad, self.counties, NOW_TS)
+
+    def test_html_is_reduced_to_text_without_changing_the_words(self):
+        self.assertEqual(svc.de_ie.html_to_text('<p>One &amp; two</p><p>Three<br/>four</p><ul><li>a</li><li>b &lt; c</li></ul>'), 'One & two\n\nThree\nfour\n• a\n• b < c')
+
+    def test_the_county_file_has_the_26_counties_with_the_codes_of_the_live_warning(self):
+        self.assertEqual(len(self.counties), 26)
+        self.assertEqual([self.counties[c]['name'] for c in ('EI04', 'EI10', 'EI11')], ['Cork', 'Galway', 'Kerry'])
+
+    def test_a_stale_cdn_copy_is_refused_and_a_young_one_accepted(self):
+        with self.assertRaisesRegex(ValueError, 'older than 30 minutes'):
+            svc.de_ie.met_eireann_alerts(lambda *a: raw_answer(IE_RAIN, {'age': '4000'}), NOW_TS)
+        self.assertEqual(len(svc.de_ie.met_eireann_alerts(lambda *a: raw_answer(IE_RAIN, {'age': '234'}), NOW_TS)), 1)
+        self.assertEqual(len(svc.de_ie.met_eireann_alerts(lambda *a: raw_answer(b'\xef\xbb\xbf' + IE_RAIN), NOW_TS)), 1)
+        for body in (b'', b'<html>upgrade</html>', b'{"warnings": []}'):
+            with self.assertRaises(ValueError):
+                svc.de_ie.met_eireann_alerts(lambda *a, b=body: raw_answer(b), NOW_TS)
+
+
+class GermanAndIrishInTheJob(unittest.TestCase):
+    def service(self, fetch, tmp):
+        return svc.AlertsService(pathlib.Path(tmp), fetch=fetch)
+
+    def test_a_failed_german_or_irish_feed_is_a_failure_not_an_all_clear(self):
+        broken = fake_fetch({svc.de_ie.DWD_ZIP_EN: urllib.error.URLError('down'), svc.de_ie.MEIE_WARNINGS: raw_answer(b'<html>x</html>')})
+        with tempfile.TemporaryDirectory() as tmp:
+            alerts, sources = self.service(broken, tmp)._collect()
+        self.assertFalse(sources['DWD']['ok'])
+        self.assertFalse(sources['Met Éireann']['ok'])
+        self.assertEqual([a for a in alerts if a['source'] in ('DWD', 'Met Éireann')], [])
+
+    def test_a_stale_german_batch_is_a_failure(self):
+        stale = fake_fetch({svc.de_ie.DWD_ZIP_DE: raw_answer(DWD_ZIP_DE, {'last-modified': 'Mon, 30 Nov 2026 12:00:00 GMT'})})
+        with tempfile.TemporaryDirectory() as tmp:
+            _, sources = self.service(stale, tmp)._collect()
+        self.assertFalse(sources['DWD']['ok'])
+        self.assertIn('older than 30 minutes', sources['DWD']['error'])
+
+    def test_last_good_alerts_are_kept_for_30_minutes_marked_stale_then_the_source_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())
+            a1, s1 = first._collect()
+            first.carry_forward(a1, s1, now=NOW_TS)
+            first._save_last_good()
+            down = fake_fetch({svc.de_ie.DWD_ZIP_DE: urllib.error.URLError('down'), svc.de_ie.MEIE_WARNINGS: urllib.error.URLError('down')})
+            second = svc.AlertsService(pathlib.Path(tmp), fetch=down)
+            a2, s2 = second._collect()
+            alerts, sources = second.carry_forward(a2, s2, now=NOW_TS + 10 * 60)
+            for name in ('DWD', 'Met Éireann'):
+                carried = [a for a in alerts if a['source'] == name]
+                self.assertTrue(carried, name)
+                self.assertTrue(all(a.get('stale') for a in carried))
+                self.assertTrue(sources[name]['stale'])
+                self.assertFalse(sources[name]['ok'])
+            third = svc.AlertsService(pathlib.Path(tmp), fetch=down)
+            a3, s3 = third._collect()
+            alerts, sources = third.carry_forward(a3, s3, now=NOW_TS + 31 * 60)
+            for name in ('DWD', 'Met Éireann'):
+                self.assertEqual([a for a in alerts if a['source'] == name], [])
+                self.assertTrue(sources[name]['unavailable'])
+
+    def test_a_carried_irish_warning_never_outlives_its_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())
+            a1, s1 = first._collect()
+            first.carry_forward(a1, s1, now=NOW_TS)
+            down = fake_fetch({svc.de_ie.MEIE_WARNINGS: urllib.error.URLError('down')})
+            second = svc.AlertsService(pathlib.Path(tmp), fetch=down)
+            second.last_good = first.last_good
+            a2, s2 = second._collect()
+            expiry = svc.de_ie._epoch('2026-12-01T14:00:00Z')
+            alerts, _ = second.carry_forward(a2, s2, now=NOW_TS + 20 * 60)
+            self.assertTrue([a for a in alerts if a['source'] == 'Met Éireann'])
+            second.last_good['Met Éireann']['t'] = expiry - 60
+            a3, s3 = second._collect()
+            alerts, _ = second.carry_forward(a3, s3, now=expiry + 60)
+            self.assertEqual([a for a in alerts if a['source'] == 'Met Éireann'], [])
+
+    def test_the_compact_file_keeps_german_and_irish_text_whole_with_the_credit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self.service(fake_fetch(), tmp)
+            s.refresh()
+            state = s.snapshot()
+            out = build.compact(state)
+        by_src = {}
+        for a in out['alerts']:
+            by_src.setdefault(a['src'], []).append(a)
+        self.assertEqual(len(by_src['DWD']), 7)
+        for a in by_src['DWD']:
+            self.assertEqual(a['credit'], 'Quelle: Deutscher Wetterdienst / Source: Deutscher Wetterdienst')
+            self.assertTrue(a['verbatim'])
+            self.assertTrue(a['issued'])
+            self.assertTrue(a['shapes'])
+        full = {a['id']: a for a in state['alerts']}
+        for a in by_src['DWD']:
+            self.assertEqual(a['area'], full[a['id']]['area'])                                  # the whole area text, however long
+            self.assertTrue(a['summary'].startswith(full[a['id']]['summary']))                   # the whole description, newlines kept
+        rain = by_src['Met Éireann'][0]
+        self.assertEqual(rain['event'], 'Status Yellow - Rain warning for Cork, Galway, Kerry')
+        self.assertIn('\n• Localised flooding', rain['summary'])
+        self.assertIn('Copyright Met Éireann', rain['credit'])
+        self.assertIn('Tailte Éireann', rain['geoCredit'])
+        self.assertTrue(out['sources']['DWD']['ok'])
+        self.assertTrue(out['sources']['Met Éireann']['ok'])
+        self.assertNotIn('credit', next(a for a in out['alerts'] if a['src'] == 'ECCC'))
+
+
+class GermanyFile(unittest.TestCase):
+    """The small file the Worker reads for a place in Germany: the Worker never opens DWD's zip."""
+
+    def refresh(self, fetch=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = svc.AlertsService(pathlib.Path(tmp), fetch=fetch or fake_fetch())
+            s.refresh()
+            return s.snapshot(), s.de_inputs
+
+    def test_the_file_carries_every_warning_whole_with_its_districts_and_the_source_status(self):
+        state, inputs = self.refresh()
+        out = svc.de_ie.build_de_file(inputs['alerts'], inputs['source'], '2026-11-30T15:10:00Z')
+        self.assertEqual(out['schema'], 'olweather.alerts-de.v1')
+        self.assertEqual(out['credit'], 'Quelle: Deutscher Wetterdienst / Source: Deutscher Wetterdienst')
+        self.assertTrue(out['source']['ok'])
+        self.assertEqual(len(out['alerts']), 7)
+        files = dwd_xml(DWD_ZIP_DE)
+        english = dwd_xml(DWD_ZIP_EN)
+        a = next(x for x in out['alerts'] if x['id'].endswith('971b4fff-a914-4e52-8ab9-6baa2a6bb766'))
+        de = next(x for x in files if '971b4fff' in tag(x, 'identifier'))
+        en = next(x for x in english if '971b4fff' in tag(x, 'identifier'))
+        self.assertEqual(a['de'], {'event': tag(de, 'event'), 'headline': tag(de, 'headline'), 'description': tag(de, 'description'), 'instruction': tag(de, 'instruction')})
+        self.assertEqual(a['en']['headline'], tag(en, 'headline'))
+        self.assertEqual(a['en']['description'], tag(en, 'description'))
+        self.assertEqual(a['en']['instruction'], tag(en, 'instruction'))
+        self.assertEqual(a['severity'], 'Moderate')
+        self.assertEqual(a['ends'], '2026-11-30T19:00:00Z')
+        self.assertEqual(len(a['cells']), 8)
+        for c in a['cells']:
+            self.assertTrue(out['cells'][c]['p'])
+        w, s, e, n = a['box']
+        self.assertTrue(5 < w < e < 16 and 47 < s < n < 55.5)
+
+    def test_districts_are_stored_once_and_shared_by_the_warnings_that_name_them(self):
+        _, inputs = self.refresh()
+        out = svc.de_ie.build_de_file(inputs['alerts'], inputs['source'], 'x')
+        named = [c for a in out['alerts'] for c in a['cells']]
+        self.assertLessEqual(len(out['cells']), len(named))
+
+    def test_the_private_geometry_never_reaches_the_shared_files(self):
+        state, _ = self.refresh()
+        text = json.dumps(state)
+        self.assertNotIn('_cells', text)
+        self.assertNotIn('_meta', text)
+        self.assertNotIn('de_inputs', text)
+        out = build.compact(state)
+        self.assertNotIn('_cells', json.dumps(out))
+
+    def test_a_run_that_could_not_read_dwd_says_so_in_the_file(self):
+        down = fake_fetch({svc.de_ie.DWD_ZIP_DE: urllib.error.URLError('down')})
+        with tempfile.TemporaryDirectory() as tmp:
+            s = svc.AlertsService(pathlib.Path(tmp), fetch=down)
+            s.refresh()
+            inputs = s.de_inputs
+        out = svc.de_ie.build_de_file(inputs['alerts'], inputs['source'], 'x')
+        self.assertFalse(out['source']['ok'])
+        self.assertTrue(out['source']['unavailable'])
+        self.assertEqual(out['alerts'], [])
+
+    # The whole run is on the fixed clock: the fixtures' own expiry times are real 2026-11-30 times, so a real clock would make this test fail as they pass.
+    @unittest.mock.patch('time.time', lambda: NOW_TS)
+    def test_a_stale_carried_run_marks_the_file_stale_and_keeps_the_alerts_for_at_most_30_minutes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())
+            a1, s1 = first._collect()
+            first.carry_forward(a1, s1, now=NOW_TS)
+            first._save_last_good()
+            second = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch({svc.de_ie.DWD_ZIP_DE: urllib.error.URLError('down')}))
+            second.refresh()
+            inputs = second.de_inputs
+        out = svc.de_ie.build_de_file(inputs['alerts'], inputs['source'], 'x')
+        self.assertTrue(out['source']['stale'])
+        self.assertFalse(out['source']['ok'])
+        self.assertEqual(len(out['alerts']), 7)
+        self.assertTrue(all(a['cells'] for a in out['alerts']))
+
+    def test_the_germany_file_is_small_enough_for_the_worker(self):
+        _, inputs = self.refresh()
+        text = json.dumps(svc.de_ie.build_de_file(inputs['alerts'], inputs['source'], 'x'), separators=(',', ':'), ensure_ascii=False)
+        self.assertLess(len(text), 120 * 1024)    # 7 warnings of the saved batch; the whole real batch (22 warnings) is measured in the report
+
+    def test_the_kv_writer_refreshes_the_germany_file_every_10_minutes_even_when_unchanged(self):
+        text = '{"a":1}'
+        last = {'hash': kvw.content_hash(text), 'at': 1000}
+        self.assertEqual(kvw.should_write(text, last, 1000 + 11 * 60, kvw.KEY_HEARTBEATS['alerts-de']), (True, 'heartbeat'))
+        self.assertEqual(kvw.should_write(text, last, 1000 + 11 * 60, kvw.HEARTBEAT_SECONDS), (False, 'unchanged'))
 
 
 class KvWrite(unittest.TestCase):

@@ -1,5 +1,5 @@
 """Official alerts for the EarthLens preview: NOAA/NWS (US), MET Norway MetAlerts, India's SACHET (through OLWeather's own Worker), and the
-national authorities of Canada (ECCC), Sweden (SMHI) and Hong Kong (Hong Kong Observatory).
+national authorities of Canada (ECCC), Sweden (SMHI), Hong Kong (Hong Kong Observatory), Germany (DWD) and Ireland (Met Eireann; see alerts_de_ie.py).
 
 Normalises all three into one list. Nothing is drawn or guessed here: an alert has a shape only when its issuer supplied one
 (NWS polygon, NWS forecast-zone polygons fetched from api.weather.gov, MET Norway polygon). SACHET's live feed gives only a centre
@@ -12,6 +12,8 @@ Run as a module of work/earthlens-server.py (AlertsService.start()). Cache: work
 import json, math, re, threading, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import alerts_de_ie as de_ie
 
 import os as _os
 # NOAA and MET Norway ask for an identifying User-Agent with a way to reach the operator; override in the job with ALERTS_USER_AGENT.
@@ -32,6 +34,7 @@ DISTRICTS_FILE = Path(__file__).resolve().parent / 'india-districts.json'
 ZONE_TTL = 14 * 86400
 REFRESH_SECONDS = 300
 SEVERITY_ORDER = {'Extreme': 0, 'Severe': 1, 'Moderate': 2, 'Minor': 3, 'Unknown': 4}
+_clock = time.time   # the job's clock for expiry and freshness of the German and Irish feeds; tests replace it
 
 # ---------------------------------------------------------------- classification
 def hazard_kind(source, event, type_code=None):
@@ -71,10 +74,10 @@ def _perp(p, a, b):
     return math.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
 
 
-def simplify(ring, tol=0.004):
+def simplify(ring, tol=0.004, digits=3):
     """Douglas-Peucker on a closed ring (iterative). Keeps at least 4 points (a triangle) or drops the ring."""
     if len(ring) <= 5:
-        return [[round(x, 3), round(y, 3)] for x, y in ring]
+        return [[round(x, digits), round(y, digits)] for x, y in ring]
     keep = [False] * len(ring)
     keep[0] = keep[-1] = True
     stack = [(0, len(ring) - 1)]
@@ -89,7 +92,7 @@ def simplify(ring, tol=0.004):
             keep[idx] = True
             stack.append((lo, idx))
             stack.append((idx, hi))
-    out = [[round(p[0], 3), round(p[1], 3)] for p, k in zip(ring, keep) if k]
+    out = [[round(p[0], digits), round(p[1], digits)] for p, k in zip(ring, keep) if k]
     return out if len(out) >= 4 else []
 
 
@@ -414,8 +417,11 @@ def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
     limit = 12 * 1024 * 1024
     with urllib.request.urlopen(req, timeout=timeout) as response:
         raw = response.read(limit + 1)
+        headers = {k.lower(): v for k, v in response.headers.items()}
     if len(raw) > limit:
         raise ValueError('response too large')
+    if accept == de_ie.RAW_ACCEPT:
+        return {'body': raw, 'headers': headers}   # the German and Irish feeds need the bytes and the file's own date headers
     return raw.decode('utf-8', 'replace') if 'xml' in accept else json.loads(raw)
 
 
@@ -429,6 +435,7 @@ class AlertsService:
         self.failed = {}         # key -> epoch of last failure
         self.sachet = {}         # identifier -> {'t', 'cap', 'polys', 'from', 'districts'}
         self.state = {'fetchedAt': None, 'alerts': [], 'zones': {}, 'sources': {}}
+        self.de_inputs = {'alerts': [], 'source': {}}   # inputs of the Germany file (see publish)
         self.last_good = {}      # source -> {'t': epoch, 'alerts': [...]}: the last run that read the source successfully
         self.stop_flag = threading.Event()
         self.thread = None
@@ -541,6 +548,19 @@ class AlertsService:
             sources['HKO'] = {'ok': True, 'count': len(items), 'ownShape': 0}
         except Exception as error:
             sources['HKO'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        # Germany (DWD) and Ireland (Met Eireann): a failed, malformed or stale answer is a failure of the source, never "no warnings".
+        try:
+            items = de_ie.dwd_alerts(self.fetch, simplify, _clock())
+            alerts += items
+            sources[de_ie.DWD_SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+        except Exception as error:
+            sources[de_ie.DWD_SOURCE] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        try:
+            items = de_ie.met_eireann_alerts(self.fetch, _clock())
+            alerts += items
+            sources[de_ie.MEIE_SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'regions')}
+        except Exception as error:
+            sources[de_ie.MEIE_SOURCE] = {'ok': False, 'error': str(error)[:120], 'count': 0}
         return alerts, sources
 
     @staticmethod
@@ -691,9 +711,13 @@ class AlertsService:
                 a['districts'] = entry['districts']
 
     def publish(self, alerts, sources):
-        zones_out, out = {}, []
+        zones_out, out, de_alerts = {}, [], []
         for a in alerts:
             a = dict(a)
+            if '_cells' in a:
+                de_alerts.append(dict(a))
+            for private in [k for k in a if k.startswith('_')]:
+                del a[private]
             if a['zoneIds']:
                 have = [k for k in a['zoneIds'] if k in self.zones and self.zones[k]['polys']]
                 for k in have:
@@ -711,6 +735,8 @@ class AlertsService:
             sources['NWS']['zonesCached'] = len(self.zones)
         with self.lock:
             self.state = {'fetchedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'alerts': out, 'zones': zones_out, 'sources': sources}
+            # Kept beside the public state (never written into the shared files): the inputs of the Germany file the Worker reads.
+            self.de_inputs = {'alerts': de_alerts, 'source': dict(sources.get(de_ie.DWD_SOURCE) or {})}
 
     def refresh(self):
         alerts, sources = self._collect()

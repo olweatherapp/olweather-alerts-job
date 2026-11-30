@@ -9,6 +9,9 @@ polygon, the forecast zones an NWS alert names, SACHET CAP polygon or LGD distri
 What this adds is only size reduction so a phone can read it: zone polygons are resolved here (the app never loads zones), shared shapes are stored
 once, rings are simplified (Douglas-Peucker, about 2 km) and rounded to 0.01 degree, holes are dropped, long texts are cut.
 
+German (DWD) and Irish (Met Eireann) alerts are marked 'verbatim': their text, area and times are not shortened, and each carries its source credit
+('credit', 'geoCredit', 'licence') and the time the authority issued it ('issued').
+
 Schema 'olweather.alerts-compact.v1':
   {schema, generatedAt, sources:{name:{ok,count,fetchedAt?,lastOkAt?,stale?,unavailable?}}, shapes:[ [ring,...] ], alerts:[{id,src,issuer,event,kind,sev,urgency,certainty,onset,ends,area,summary,url,shapes:[index,...],point}]}
   ring = [[lon,lat],...] (exterior only); sev 0 Unknown, 1 Minor, 2 Moderate, 3 Severe, 4 Extreme.
@@ -85,14 +88,25 @@ def compact(state):
         point = a.get('point')
         if not idx and not point:
             continue   # nothing to draw: it stays out (the website lists it, the map cannot place it)
-        alerts.append({
+        item = {
             'id': a.get('id'), 'src': a.get('source'), 'issuer': (a.get('issuer') or '')[:60], 'event': (a.get('event') or '')[:80],
             'kind': a.get('kind') or 'other', 'sev': SEV.get(a.get('severity'), 0), 'urgency': a.get('urgency'), 'certainty': a.get('certainty'),
             'onset': a.get('onset'), 'ends': a.get('ends'), 'area': (a.get('area') or '')[:MAX_AREA],
             'summary': (a.get('summary') or a.get('headline') or '').replace('\n', ' ')[:MAX_SUMMARY], 'url': a.get('url'),
             'shapes': idx, 'point': point if point and len(point) == 2 else None,
             **({'stale': True} if a.get('stale') else {}),
-        })
+        }
+        if a.get('verbatim'):
+            # German (DWD) and Irish (Met Eireann) warnings are carried exactly as the authority published them: nothing is shortened or joined
+            # into one line, the source credit travels with every warning, and the issue time is kept. (Only the outlines are simplified, for drawing.)
+            text = a.get('summary') or a.get('headline') or ''
+            if a.get('instruction'):
+                text = text + '\n\n' + a['instruction']
+            item.update({
+                'event': a.get('event') or '', 'area': a.get('area') or '', 'summary': text, 'issuer': a.get('issuer') or '',
+                'issued': a.get('issued'), 'credit': a.get('credit'), 'geoCredit': a.get('geoCredit'), 'licence': a.get('licence'), 'verbatim': True,
+            })
+        alerts.append(item)
     # Each source says whether it was read this run, when, and whether its alerts are carried over from an earlier good run (stale).
     srcs = {}
     for k, v in (state.get('sources') or {}).items():
@@ -111,6 +125,7 @@ def main():
     ap.add_argument('--from-file')
     ap.add_argument('--out', required=True)
     ap.add_argument('--out-full', help='also write the full snapshot the website Earth-Lens reads (KV key alerts)')
+    ap.add_argument('--out-de', help='also write the small Germany file the Worker reads for a place in Germany (KV key alerts-de)')
     args = ap.parse_args()
     if args.from_url:
         req = urllib.request.Request(args.from_url, headers={'User-Agent': 'OLWeather-alerts-snapshot/1.0'})
@@ -122,6 +137,7 @@ def main():
         service = alerts_service.AlertsService(HERE / 'alerts-cache')
         service.refresh()
         state = service.snapshot()
+    de_inputs = service.de_inputs if args.out_de and not (args.from_url or args.from_file) else None
     srcs = state.get('sources') or {}
     if srcs and not any(v.get('ok') for v in srcs.values()):
         sys.exit('every official feed failed: not writing a snapshot (the old one stays until it is too old to show)')
@@ -131,6 +147,13 @@ def main():
     pathlib.Path(args.out).write_text(text, encoding='utf-8')
     if args.out_full:
         pathlib.Path(args.out_full).write_text(json.dumps(state, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+    if args.out_de:
+        if de_inputs is None:
+            sys.exit('--out-de needs a live refresh (not --from-url or --from-file)')
+        import alerts_de_ie
+        de_text = json.dumps(alerts_de_ie.build_de_file(de_inputs['alerts'], de_inputs['source'], state.get('fetchedAt')), separators=(',', ':'), ensure_ascii=False)
+        pathlib.Path(args.out_de).write_text(de_text, encoding='utf-8')
+        print(f'wrote {args.out_de}: {len(de_text) / 1024:.0f} KB')
     print(f"wrote {args.out}: {len(text) / 1024:.0f} KB, {len(out['alerts'])} alerts of {len(state.get('alerts') or [])}, {len(out['shapes'])} shapes")
 
 
