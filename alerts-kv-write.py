@@ -11,6 +11,8 @@ Secrets come only from the environment and are never printed. Any failure to wri
 import argparse, hashlib, json, os, pathlib, re, sys, time, urllib.error, urllib.request
 
 HEARTBEAT_SECONDS = 20 * 60
+# The Germany file is read by the Worker, which treats a file older than 30 minutes as unavailable; a 10-minute heartbeat keeps a quiet day safely inside that.
+KEY_HEARTBEATS = {'alerts-de': 10 * 60}
 VOLATILE = {'generatedAt', 'fetchedAt'}
 
 
@@ -65,7 +67,7 @@ def run(pairs, state_path, account, namespace, token, now=None, opener=urllib.re
     for key, file in pairs:
         text = pathlib.Path(file).read_text(encoding='utf-8')
         json.loads(text)   # never write something that is not valid JSON
-        write, reason = should_write(text, state.get(key), now, heartbeat)
+        write, reason = should_write(text, state.get(key), now, min(heartbeat, KEY_HEARTBEATS.get(key, heartbeat)))
         print(f'{key}: {"write (" + reason + ")" if write else "skip (unchanged)"}')
         if write:
             kv_put(account, namespace, key, text, token, opener)
@@ -81,11 +83,15 @@ def main():
     ap.add_argument('--compact', required=True)
     ap.add_argument('--full', required=True)
     ap.add_argument('--state', default='alerts-cache/kv-last-write.json')
+    ap.add_argument('--de', help='the small Germany file (KV key alerts-de); written only when given and present')
     args = ap.parse_args()
     token, account, namespace = (os.environ.get(n, '') for n in ('CF_TOKEN', 'CF_ACCOUNT', 'CF_KV'))
     if not (token and account and namespace):
         sys.exit('missing Cloudflare settings in the environment')
-    run([('alerts-compact', args.compact), ('alerts', args.full)], args.state, account, namespace, token)
+    pairs = [('alerts-compact', args.compact), ('alerts', args.full)]
+    if args.de and pathlib.Path(args.de).exists():
+        pairs.append(('alerts-de', args.de))
+    run(pairs, args.state, account, namespace, token)
 
 
 if __name__ == '__main__':
