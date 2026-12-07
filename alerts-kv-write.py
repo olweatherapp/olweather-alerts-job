@@ -6,6 +6,11 @@ alerts as the run before. A file is written when its content changed, or when th
 
 "Content" ignores the volatile timestamps (generatedAt, fetchedAt, per-source fetchedAt) so a run that read the same alerts again is "unchanged".
 
+Edits wait, new warnings never do (2026-12-08: the alerts job used about 770 of the free plan's 1,000 KV writes a day). A change that brings a
+warning the last written file did not have (a new event for an area, or a new severity) is written at once. Any other change (a warning's text,
+end time or outline updated, a warning expired or cancelled, a source's status) is written once EDIT_GAP_SECONDS have passed since this key's last
+write: at most 15 minutes after the write before it, plus the 5 minutes to the next run.
+
 Secrets come only from the environment and are never printed. Any failure to write exits non-zero, so the workflow fails and GitHub emails the owner.
 """
 import argparse, hashlib, json, os, pathlib, re, sys, time, urllib.error, urllib.request
@@ -14,6 +19,7 @@ HEARTBEAT_SECONDS = 20 * 60
 # The Germany file is read by the Worker, which treats a file older than 30 minutes as unavailable; a 10-minute heartbeat keeps a quiet day safely inside that.
 KEY_HEARTBEATS = {'alerts-de': 10 * 60}
 VOLATILE = {'generatedAt', 'fetchedAt'}
+EDIT_GAP_SECONDS = 15 * 60
 
 
 def _strip(value):
@@ -29,12 +35,32 @@ def content_hash(text):
     return hashlib.sha256(json.dumps(_strip(json.loads(text)), sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def should_write(text, last, now, heartbeat=HEARTBEAT_SECONDS):
-    """(write?, reason). last is {'hash', 'at'} from the previous write, or None."""
+def warning_keys(text):
+    """One key per warning: source, event, area and severity. A warning re-issued with a new id but the same event, area and severity (an
+    update) keeps its key; a new event, a new area or a changed severity is a new key. Without event and area, the id is the key."""
+    keys = set()
+    for a in json.loads(text).get('alerts') or []:
+        if not isinstance(a, dict):
+            continue
+        event = a.get('event') or (a.get('de') or {}).get('event')
+        area = a.get('area') or ','.join(sorted(str(c) for c in a.get('cells') or []))
+        if not event and not area:
+            keys.add('id:' + str(a.get('id')))
+            continue
+        keys.add('|'.join(str(x) for x in (a.get('src') or a.get('source'), event, area, a.get('sev', a.get('severity')))))
+    return keys
+
+
+def should_write(text, last, now, heartbeat=HEARTBEAT_SECONDS, edit_gap=EDIT_GAP_SECONDS):
+    """(write?, reason). last is {'hash', 'at', 'keys'} from the previous write, or None."""
     if not last or 'hash' not in last:
         return True, 'first write'
     if content_hash(text) != last['hash']:
-        return True, 'changed'
+        if 'keys' not in last or warning_keys(text) - set(last['keys']):
+            return True, 'new warning'
+        if now - float(last.get('at', 0)) >= edit_gap:
+            return True, 'changed'
+        return False, 'changed, waits for the edit gap'
     if now - float(last.get('at', 0)) >= heartbeat:
         return True, 'heartbeat'
     return False, 'unchanged'
@@ -68,10 +94,10 @@ def run(pairs, state_path, account, namespace, token, now=None, opener=urllib.re
         text = pathlib.Path(file).read_text(encoding='utf-8')
         json.loads(text)   # never write something that is not valid JSON
         write, reason = should_write(text, state.get(key), now, min(heartbeat, KEY_HEARTBEATS.get(key, heartbeat)))
-        print(f'{key}: {"write (" + reason + ")" if write else "skip (unchanged)"}')
+        print(f'{key}: {"write (" + reason + ")" if write else "skip (" + reason + ")"}')
         if write:
             kv_put(account, namespace, key, text, token, opener)
-            state[key] = {'hash': content_hash(text), 'at': now}
+            state[key] = {'hash': content_hash(text), 'at': now, 'keys': sorted(warning_keys(text))}
             written.append(key)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(state), encoding='utf-8')

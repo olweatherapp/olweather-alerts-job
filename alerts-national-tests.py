@@ -653,8 +653,68 @@ class KvWrite(unittest.TestCase):
         last = {'hash': kvw.content_hash(text), 'at': 1000}
         self.assertEqual(kvw.should_write(text, None, 5000), (True, 'first write'))
         self.assertEqual(kvw.should_write(text, last, 1000 + 5 * 60), (False, 'unchanged'))
-        self.assertEqual(kvw.should_write(self.doc(count=4), last, 1000 + 60), (True, 'changed'))
+        self.assertEqual(kvw.should_write(self.doc(count=4), last, 1000 + 60), (True, 'new warning'))
         self.assertEqual(kvw.should_write(text, last, 1000 + 20 * 60), (True, 'heartbeat'))
+
+    def warn(self, *alerts, ok=True):
+        return json.dumps({'schema': 'olweather.alerts-compact.v1', 'generatedAt': '2026-12-08T00:00:00Z', 'sources': {'NWS': {'ok': ok}},
+                           'alerts': [{'id': i, 'src': 'NWS', 'event': e, 'area': ar, 'sev': sv, 'ends': en} for i, e, ar, sv, en in alerts]})
+
+    def last_of(self, text, at=1000):
+        return {'hash': kvw.content_hash(text), 'at': at, 'keys': sorted(kvw.warning_keys(text))}
+
+    def test_a_new_warning_is_written_at_once(self):
+        old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
+        new = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'), ('b', 'Tornado Warning', 'Dallas, TX', 4, 'y'))
+        self.assertEqual(kvw.should_write(new, self.last_of(old), 1000 + 60), (True, 'new warning'))
+
+    def test_a_higher_severity_or_a_new_area_is_written_at_once(self):
+        old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
+        self.assertEqual(kvw.should_write(self.warn(('a2', 'Flood Watch', 'King, WA', 3, 'x')), self.last_of(old), 1060)[0], True)
+        self.assertEqual(kvw.should_write(self.warn(('a', 'Flood Watch', 'King, WA; Pierce, WA', 2, 'x')), self.last_of(old), 1060)[0], True)
+
+    def test_an_update_waits_at_most_the_edit_gap(self):
+        old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
+        upd = self.warn(('a2', 'Flood Watch', 'King, WA', 2, 'later'))      # same warning re-issued with a new id and end time
+        last = self.last_of(old)
+        self.assertEqual(kvw.should_write(upd, last, 1000 + 5 * 60), (False, 'changed, waits for the edit gap'))
+        self.assertEqual(kvw.should_write(upd, last, 1000 + 15 * 60), (True, 'changed'))
+        gone = self.warn()                                                   # expired or cancelled
+        self.assertEqual(kvw.should_write(gone, last, 1000 + 10 * 60)[0], False)
+        self.assertEqual(kvw.should_write(gone, last, 1000 + 15 * 60), (True, 'changed'))
+
+    def test_an_old_state_without_keys_writes_once(self):
+        old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
+        self.assertEqual(kvw.should_write(self.warn(('a', 'Flood Watch', 'King, WA', 2, 'y')), {'hash': kvw.content_hash(old), 'at': 1000}, 1060), (True, 'new warning'))
+
+    def test_germany_keys_use_event_and_districts(self):
+        de = json.dumps({'alerts': [{'id': 'x1', 'severity': 'Moderate', 'cells': ['B', 'A'], 'de': {'event': 'GLÄTTE'}}]})
+        self.assertEqual(kvw.warning_keys(de), {'None|GLÄTTE|A,B|Moderate'})
+
+    def test_a_busy_day_stays_well_under_the_free_limit_and_no_edit_waits_over_20_minutes(self):
+        # every 5-minute run sees an updated warning, and every hour a new one: the worst ordinary day
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            writes, last_change_at, worst = [], {}, [0]
+            class Resp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            opener = lambda req, timeout=60: (writes.append(req.full_url), Resp())[1]
+            pending = {}
+            for i in range(288):
+                now = 1_000_000 + i * 300
+                rows = [('n%d' % h, 'Warning %d' % h, 'Area %d' % h, 3, 'v') for h in range(i // 12 + 1)]
+                rows.append(('u', 'Flood Watch', 'King, WA', 2, 'edit %d' % i))
+                text = self.warn(*rows)
+                for key, name in (('alerts-compact', 'a.json'), ('alerts', 'b.json')):
+                    (tmp / name).write_text(text, encoding='utf-8')
+                    pending.setdefault(key, now)
+                done = kvw.run([('alerts-compact', tmp / 'a.json'), ('alerts', tmp / 'b.json')], tmp / 'state.json', 'a' * 32, 'a' * 32, 'tok', now=now, opener=opener)
+                for key in done:
+                    worst[0] = max(worst[0], now - pending.pop(key))
+            self.assertLessEqual(len(writes), 2 * (24 * 4 + 24 + 1))         # an edit write every 15 minutes at most, plus 24 new warnings
+            self.assertLessEqual(worst[0], 20 * 60)                           # no change waits over 15 minutes plus one 5-minute run
 
     def test_a_day_of_unchanged_runs_writes_far_fewer_than_288_times(self):
         with tempfile.TemporaryDirectory() as tmp:
