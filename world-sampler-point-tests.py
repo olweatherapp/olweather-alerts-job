@@ -48,8 +48,8 @@ def good(lat, lon, hours):
     return point(lat, lon)
 
 w = run(good)
-LAND = s.LAND_MASK.count('1')
-check('one request per land point (%d), none for the ocean' % LAND, len(calls) == LAND and len(set(calls)) == LAND and 800 < LAND < 900)
+LAND = sum(1 for k, c in enumerate(s.LAND_MASK) if c == '1' and s.LATS[k // 72] > s.SOUTH_OF_WEATHERAPI)
+check('one request per land point (%d), none for the ocean' % LAND, len(calls) == LAND and len(set(calls)) == LAND and 600 < LAND < 800)
 check('every point has data: land from WeatherAPI, ocean from GFS', w['missingPoints'] == [] and len(w['gfsPoints']) == 2520 - LAND and w['calls'] == LAND)
 ocean = w['gfsPoints'][0]
 check('a GFS point is converted (K to C, Pa to hPa, m/s to km/h, wind from the east, mm per hour, no UV)',
@@ -62,7 +62,7 @@ check('the lattice is 35 x 72 from -85/-180 with 5 degree steps', w['rows'] == 3
 check('every point asks for the requested hours', all(c[2] == HOURS for c in calls))
 check('file has the world schema, 60 hours, all 8 fields, 2,520 series each', w['schema'] == s.SCHEMA and w['hours'] == 60 and set(w['fields']) == set(s.FIELDS) and all(len(v) == 2520 and all(len(x) == 60 for x in v) for v in w['fields'].values()))
 check('not synthetic and no missing points', w['synthetic'] is False and w['missingPoints'] == [])
-check('point order is row (latitude) major', w['fields']['t'][0][0] == point(-85, -180)['fields']['t'][0] and w['fields']['t'][72][0] == point(-80, -180)['fields']['t'][0])
+check('point order is row (latitude) major', w['fields']['t'][(45 + 85) // 5 * 72 + 38][0] == point(45, 10)['fields']['t'][0] and w['fields']['t'][(50 + 85) // 5 * 72 + 38][0] == point(50, 10)['fields']['t'][0])
 
 # a point that fails every first try but answers on the second pass is not left missing
 failed_once = {}
@@ -94,7 +94,7 @@ def stubborn(lat, lon, hours):
 w = run(stubborn)
 check('a failing land point is filled from GFS', idx_of(45, 10) in w['gfsPoints'] and w['missingPoints'] == [])
 check('a refused (422) point is asked once only', asked.count((0, 20)) == 1)
-check('with GFS a stubborn point is tried 3 times only, then GFS fills it (no slow second pass)', asked.count((45, 10)) == 3)
+check('with GFS a stubborn point is tried twice only, then GFS fills it (no slow second pass)', asked.count((45, 10)) == 2)
 asked.clear()
 w = run(stubborn, gfs=NO_GFS)
 check('without GFS the failing land point is missing and null', idx_of(45, 10) in w['missingPoints'] and all(v is None for v in w['fields']['t'][idx_of(45, 10)]))
@@ -155,6 +155,19 @@ def flaky(lat, lon, hours):
         raise urllib.error.HTTPError('u', 502, 'Bad Gateway', {}, None)
     return point(lat, lon)
 check('a few early failures do not stop the run', run(flaky)['rows'] == 35)
+
+# Antarctica is never asked of WeatherAPI
+check('no request south of 60S', all(c[0] > -60 for c in calls))
+
+# a slow WeatherAPI cannot outlast the budget: the rest comes from GFS
+ticks = [0.0]
+def slow(lat, lon, hours):
+    ticks[0] += 10.0                 # every request "takes" 10 s of the clock
+    return point(lat, lon)
+wb = s.build(HOURS, fetch=slow, rate=10000, workers=1, sleep=lambda x: None, now=lambda: START + 600, gfs_load=GFS, log=lambda *a: None,
+             budget=600, clock=lambda: ticks[0])
+check('after the budget no more WeatherAPI requests; GFS fills the rest and the file is complete',
+      ticks[0] <= 610 + 10 and wb['missingPoints'] == [] and 0 < wb['calls'] < LAND)
 
 # the file is the shape the app and website parse
 json.dumps(w)
