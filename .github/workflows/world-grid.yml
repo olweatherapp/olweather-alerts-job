@@ -1,4 +1,4 @@
-# Refreshes the saved world forecast file twice a day (every 12 hours) and writes it to Cloudflare KV key `world-grid`.
+# Refreshes the saved world forecast file four times a day (every 6 hours) and writes it to Cloudflare KV key `world-grid`.
 # Land points (838) are one WeatherAPI call each, made by the OLWeather Worker (which holds the key; no key here). Ocean points, and any
 # land point the Worker cannot serve, come from NOAA GFS (public domain): WeatherAPI answers open ocean with 1006 since 2026-12-04.
 # Same safety rules as the alerts job: no pull_request trigger, no token rights for GITHUB_TOKEN, pinned actions, nothing from npm,
@@ -6,7 +6,7 @@
 name: world-grid
 on:
   schedule:
-    - cron: '17 5,17 * * *'
+    - cron: '17 5,11,17,23 * * *'   # every 6 h, about 5 h after each GFS cycle (00/06/12/18 UTC) is published
   workflow_dispatch: {}
 permissions: {}
 concurrency:
