@@ -130,8 +130,8 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
                 good_count[0] += 1
             elif done[0] >= probe and good_count[0] == 0:
                 stop.set()
-            if progress and (done[0] % 100 == 0 or done[0] == total):
-                progress(done[0], total)
+            if progress and (done[0] % 100 == 0 or done[0] == len(land)):
+                progress(done[0], len(land))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for f in [pool.submit(job, i, j) for i, j in land]:
@@ -144,17 +144,20 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
 
     # Second pass: one-off failures (a timeout, a busy moment) are asked again after a pause, so a run rarely ends with gaps.
     # Points the route refused are not asked again, and a point that still fails stays unavailable (never filled from a neighbour).
-    for round_ in range(0 if stop.is_set() else second_passes):
+    # With GFS at hand a point that failed three times is filled from GFS at once: no slow one-by-one second pass (WeatherAPI cannot place
+    # inland Antarctica or Greenland either, and those retries alone can outlast the job's time limit).
+    for round_ in range(0 if (stop.is_set() or grids is not None) else second_passes):
         again = [k for k, v in results.items() if v is None and k not in refused]
         if not again:
             break
         sleep(second_pass_pause)
         if progress:
-            progress(total, total)
+            progress(len(land), len(land))
         for k in sorted(again):
             results[k] = ask(*k)
 
     calls = sum(1 for b in results.values() if b is not None)
+    log('WeatherAPI answered %d of %d land points; the rest from GFS.' % (calls, len(land)))
     gfs_points = []
     if grids is not None:
         for i in range(len(LATS)):

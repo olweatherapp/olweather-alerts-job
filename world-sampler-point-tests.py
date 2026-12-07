@@ -73,8 +73,8 @@ def flaky(lat, lon, hours):
         if failed_once[key] <= 3:             # the three tries of the main pass all fail
             raise urllib.error.URLError('busy')
     return point(lat, lon)
-w = run(flaky)
-check('a point that fails the main pass is asked again on the second pass and filled', w['missingPoints'] == [] and w['calls'] == LAND and failed_once[(45, 10)] == 4)
+w = run(flaky, gfs=NO_GFS)
+check('a point that fails the main pass is asked again on the second pass and filled', (45 + 85) // 5 * 72 + (10 + 180) // 5 not in w['missingPoints'] and w['calls'] == LAND and failed_once[(45, 10)] == 4)
 check('the second pass asks only the failed points (3 failures + 1 success each)', failed_once == {(45, 10): 4, (0, 20): 4})
 
 def land(lat, lon):
@@ -94,9 +94,11 @@ def stubborn(lat, lon, hours):
 w = run(stubborn)
 check('a failing land point is filled from GFS', idx_of(45, 10) in w['gfsPoints'] and w['missingPoints'] == [])
 check('a refused (422) point is asked once only', asked.count((0, 20)) == 1)
-check('a stubborn point is tried 3 times in the main pass and 3 in the one second pass', asked.count((45, 10)) == 6)
+check('with GFS a stubborn point is tried 3 times only, then GFS fills it (no slow second pass)', asked.count((45, 10)) == 3)
+asked.clear()
 w = run(stubborn, gfs=NO_GFS)
 check('without GFS the failing land point is missing and null', idx_of(45, 10) in w['missingPoints'] and all(v is None for v in w['fields']['t'][idx_of(45, 10)]))
+check('without GFS a stubborn point gets the second pass (3 + 3 tries)', asked.count((45, 10)) == 6)
 
 # too many dead points and no GFS: no file
 def many_dead(lat, lon, hours):
