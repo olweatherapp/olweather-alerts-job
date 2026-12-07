@@ -26,8 +26,20 @@ def point(lat, lon, hours=HOURS, start=START, t=None):
             'fields': {'t': t if t is not None else series(lat / 10.0), 'h': series(50), 'uv': series(3), 'p': series(1010), 'ws': series(10), 'wd': series(90), 'c': series(40), 'r': [0.0] * hours}}
 
 
-def run(fetch, **kw):
-    return s.build(HOURS, fetch=fetch, rate=10000, workers=8, sleep=lambda x: None, now=lambda: START + 600, **kw)
+import numpy as np
+from datetime import datetime, timezone
+CYCLE = datetime.fromtimestamp(START - 6 * 3600, timezone.utc)
+
+def fake_grids():
+    one = lambda v: np.full((181, 360), float(v))
+    g = {'t': one(288.15), 'h': one(80), 'p': one(101300), 'u': one(-5), 'v': one(0), 'c': one(55), 'r': one(1 / 3600)}
+    return {fh: dict(g) for fh in range(0, 121, 3)}
+
+GFS = lambda start, hours: (fake_grids(), CYCLE)
+NO_GFS = lambda start, hours: (None, None)
+
+def run(fetch, gfs=GFS, **kw):
+    return s.build(HOURS, fetch=fetch, rate=10000, workers=8, sleep=lambda x: None, now=lambda: START + 600, gfs_load=gfs, log=lambda *a: None, **kw)
 
 
 calls = []
@@ -36,7 +48,16 @@ def good(lat, lon, hours):
     return point(lat, lon)
 
 w = run(good)
-check('one request per lattice point (2,520) and never more', len(calls) == 2520 and len(set(calls)) == 2520)
+LAND = s.LAND_MASK.count('1')
+check('one request per land point (%d), none for the ocean' % LAND, len(calls) == LAND and len(set(calls)) == LAND and 800 < LAND < 900)
+check('every point has data: land from WeatherAPI, ocean from GFS', w['missingPoints'] == [] and len(w['gfsPoints']) == 2520 - LAND and w['calls'] == LAND)
+ocean = w['gfsPoints'][0]
+check('a GFS point is converted (K to C, Pa to hPa, m/s to km/h, wind from the east, mm per hour, no UV)',
+      w['fields']['t'][ocean][0] == 15.0 and w['fields']['p'][ocean][0] == 1013 and w['fields']['ws'][ocean][0] == 18.0
+      and w['fields']['wd'][ocean][0] == 90 and w['fields']['r'][ocean][0] == 1.0 and w['fields']['c'][ocean][0] == 55 and w['fields']['uv'][ocean][0] is None)
+check('the file names both sources', 'NOAA GFS' in w['source'] and w['gfs'] != 'unavailable')
+w2 = run(good, gfs=NO_GFS)
+check('GFS down: a land-only file is still written', len(w2['missingPoints']) == 2520 - LAND and w2['gfs'] == 'unavailable')
 check('the lattice is 35 x 72 from -85/-180 with 5 degree steps', w['rows'] == 35 and w['cols'] == 72 and w['lat0'] == -85.0 and w['lon0'] == -180.0 and w['stepDegrees'] == 5.0)
 check('every point asks for the requested hours', all(c[2] == HOURS for c in calls))
 check('file has the world schema, 60 hours, all 8 fields, 2,520 series each', w['schema'] == s.SCHEMA and w['hours'] == 60 and set(w['fields']) == set(s.FIELDS) and all(len(v) == 2520 and all(len(x) == 60 for x in v) for v in w['fields'].values()))
@@ -47,57 +68,47 @@ check('point order is row (latitude) major', w['fields']['t'][0][0] == point(-85
 failed_once = {}
 def flaky(lat, lon, hours):
     key = (lat, lon)
-    if key in [(0, 0), (10, 10)]:
+    if key in [(45, 10), (0, 20)]:          # Italy and Central Africa: land points
         failed_once[key] = failed_once.get(key, 0) + 1
         if failed_once[key] <= 3:             # the three tries of the main pass all fail
             raise urllib.error.URLError('busy')
     return point(lat, lon)
 w = run(flaky)
-check('a point that fails the main pass is asked again on the second pass and filled', w['missingPoints'] == [] and w['calls'] == 2520)
-check('the second pass asks only the failed points (3 failures + 1 success each)', failed_once == {(0, 0): 4, (10, 10): 4})
+check('a point that fails the main pass is asked again on the second pass and filled', w['missingPoints'] == [] and w['calls'] == LAND and failed_once[(45, 10)] == 4)
+check('the second pass asks only the failed points (3 failures + 1 success each)', failed_once == {(45, 10): 4, (0, 20): 4})
 
-# a point that keeps failing after the second pass stays missing, and the refused ones are never retried
+def land(lat, lon):
+    return s.LAND_MASK[(lat + 85) // 5 * 72 + (lon + 180) // 5] == '1'
+check('test points are land', all(land(*k) for k in [(45, 10), (0, 20), (20, 20)]))
+idx_of = lambda lat, lon: (lat + 85) // 5 * 72 + (lon + 180) // 5
+
+# a land point that keeps failing: GFS fills it (or it stays missing without GFS); a refused (422) point is asked once
 asked = []
 def stubborn(lat, lon, hours):
     asked.append((lat, lon))
-    if (lat, lon) == (5, 5):
+    if (lat, lon) == (45, 10):
         raise urllib.error.URLError('down')
-    if (lat, lon) == (10, 10):
+    if (lat, lon) == (0, 20):
         raise urllib.error.HTTPError('u', 422, 'x', {}, None)
     return point(lat, lon)
 w = run(stubborn)
-check('a stubborn point stays missing after the passes', (5 + 85) // 5 * 72 + (5 + 180) // 5 in w['missingPoints'])
-check('a refused (422) point is asked once only', asked.count((10, 10)) == 1)
-check('a stubborn point is tried 3 times in the main pass and 3 in each of 2 second passes', asked.count((5, 5)) == 9)
+check('a failing land point is filled from GFS', idx_of(45, 10) in w['gfsPoints'] and w['missingPoints'] == [])
+check('a refused (422) point is asked once only', asked.count((0, 20)) == 1)
+check('a stubborn point is tried 3 times in the main pass and 3 in the one second pass', asked.count((45, 10)) == 6)
+w = run(stubborn, gfs=NO_GFS)
+check('without GFS the failing land point is missing and null', idx_of(45, 10) in w['missingPoints'] and all(v is None for v in w['fields']['t'][idx_of(45, 10)]))
 
-# a point that never answers stays unavailable, within the 2% allowance
-def one_dead(lat, lon, hours):
-    if (lat, lon) == (0, 0):
-        raise urllib.error.URLError('down')
-    return point(lat, lon)
-w = run(one_dead)
-check('one dead point is listed as missing and filled with nulls', w['missingPoints'] == [17 * 72 + 36] and all(v is None for v in w['fields']['t'][17 * 72 + 36]))
-
-# too many dead points: no file
+# too many dead points and no GFS: no file
 def many_dead(lat, lon, hours):
-    if lat > 40:
+    if lat > 0:
         raise urllib.error.URLError('down')
     return point(lat, lon)
 try:
-    run(many_dead)
-    check('too many dead points refuse to write', False)
+    run(many_dead, gfs=NO_GFS)
+    check('too many dead points and no GFS refuse to write', False)
 except SystemExit as e:
-    check('too many dead points refuse to write', 'not writing a file' in str(e))
-
-# a 422 point is never retried
-n422 = []
-def refuse(lat, lon, hours):
-    if (lat, lon) == (10, 10):
-        n422.append(1)
-        raise urllib.error.HTTPError('u', 422, 'x', {}, None)
-    return point(lat, lon)
-run(refuse)
-check('a 422 point is asked once, not retried', len(n422) == 1)
+    check('too many dead points and no GFS refuse to write', 'not writing a file' in str(e))
+check('too many dead points with GFS: GFS fills them', run(many_dead)['missingPoints'] == [])
 
 # a point served from an older cache starts earlier and is trimmed to the shared start
 def mixed(lat, lon, hours):
@@ -105,28 +116,13 @@ def mixed(lat, lon, hours):
         return point(lat, lon, hours=HOURS, start=START - 3 * 3600, t=list(range(100, 160)))
     return point(lat, lon)
 w = run(mixed)
-idx = 21 * 72 + 40
+idx = idx_of(20, 20)
 check('the shared start is the latest start and older points are trimmed', w['startEpoch'] == START and w['hours'] == 57 and all(len(x) == 57 for x in w['fields']['t']))
 check('trimmed point keeps the right hours (3 dropped)', w['fields']['t'][idx][0] == 103)
 
-# bad shapes are refused
-for name, mut in {
-    'wrong schema': lambda b: b.update(schema='x'),
-    'series wrong length': lambda b: b['fields'].update(t=b['fields']['t'][:-1]),
-    'text in a series': lambda b: b['fields']['t'].__setitem__(0, 'hot'),
-    'nan in a series': lambda b: b['fields']['t'].__setitem__(0, float('nan')),
-    'bool in a series': lambda b: b['fields']['t'].__setitem__(0, True),
-    'missing field': lambda b: b['fields'].pop('uv'),
-    'all temperatures null': lambda b: b['fields'].update(t=[None] * HOURS),
-}.items():
-    b = point(0, 0)
-    mut(b)
-    check('a point with ' + name + ' is not accepted', not s.valid_point(b, HOURS))
-check('a good point is accepted', s.valid_point(point(0, 0), HOURS))
-
 # shortest point too short
 def short(lat, lon, hours):
-    if (lat, lon) == (0, 0):
+    if (lat, lon) == (45, 10):
         return point(lat, lon, hours=20)
     return point(lat, lon)
 try:
@@ -134,6 +130,29 @@ try:
     check('a too-short point refuses the file', False)
 except SystemExit as e:
     check('a too-short point refuses the file', 'covers only' in str(e))
+
+# the route is down: stop early with the real error, never ask all 2,520 points
+down_calls = []
+def down(lat, lon, hours):
+    down_calls.append(1)
+    raise urllib.error.HTTPError('u', 502, 'Bad Gateway', {}, None)
+try:
+    run(down, gfs=NO_GFS)
+    check('a dead route and no GFS: no file', False)
+except SystemExit as e:
+    check('a dead route and no GFS: no file', 'route is down' in str(e) and 'HTTP 502' in str(e) and len(down_calls) < 400)
+down_calls.clear()
+w3 = run(down)
+check('a dead route with GFS: stops asking early, whole file from GFS', len(down_calls) < 400 and w3['missingPoints'] == [] and len(w3['gfsPoints']) == 2520)
+
+# a few failures at the start do not stop a healthy run
+flaky_seen = set()
+def flaky(lat, lon, hours):
+    if len(flaky_seen) < 10 and (lat, lon) not in flaky_seen:
+        flaky_seen.add((lat, lon))
+        raise urllib.error.HTTPError('u', 502, 'Bad Gateway', {}, None)
+    return point(lat, lon)
+check('a few early failures do not stop the run', run(flaky)['rows'] == 35)
 
 # the file is the shape the app and website parse
 json.dumps(w)

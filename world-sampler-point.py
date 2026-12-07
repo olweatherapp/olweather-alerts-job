@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Builds the saved world forecast file (schema olweather.earthlens.world-grid.v1) from OLWeather's one-call-per-point Worker route.
 
-One request per lattice point (35 x 72 = 2,520 points, 5 degrees apart), each one WeatherAPI call made by the Worker, which holds the key:
-no key is used or needed here. Compared with the older 3x3 route (nine calls per point, 25 hours) this costs a ninth and holds up to 72 hours.
+Land lattice points (838 of 35 x 72 = 2,520, 5 degrees apart) are asked of the Worker, one WeatherAPI call each; the Worker holds
+the key, so no key is used or needed here. WeatherAPI answers open-ocean points with 1006 "No matching location found" (since
+2026-12-04), so ocean points, and any land point the route fails, come from NOAA GFS (world_gfs.py). If the route is down altogether
+the whole file comes from GFS; if GFS is down the file is land-only. Either way the map is never left with an expired file. Compared with the older 3x3 route (nine calls per point, 25 hours) this costs a ninth and holds up to 72 hours.
 
 Writes the file only when it is complete enough to trust: at least 98% of the points must have data and every point is aligned to the same UTC
 start hour. A refused run leaves the old file untouched (the caller does not upload anything).
@@ -13,6 +15,9 @@ Env:  WORLD_POINT_ENDPOINT overrides the Worker address; WORLD_SAMPLER_USER_AGEN
 import argparse, concurrent.futures, json, math, os, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import world_gfs
+
 SCHEMA = 'olweather.earthlens.world-grid.v1'
 POINT_SCHEMA = 'olweather.weather-world-point.v1'
 ENDPOINT = os.environ.get('WORLD_POINT_ENDPOINT', 'https://olweather-rc2.olweather-app.workers.dev/api/v1/weather-world-point')
@@ -22,6 +27,9 @@ STEP = 5
 LATS = [-85 + STEP * i for i in range(35)]       # -85 .. 85
 LONS = [-180 + STEP * j for j in range(72)]      # -180 .. 175
 MIN_GOOD_SHARE = 0.98
+MIN_LAND_ONLY_SHARE = 0.30   # GFS down: a land-only file (about a third of the points) still beats an expired one
+# 1 = land in GFS's land mask at the lattice point, rows from -85 to 85, columns from -180 to 175 (GFS 1 degree, 2026-12-08).
+LAND_MASK = '111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111000000000111111111111111100000001111111111111111111111111111111111111000000000000000000000000111000000000000101110111111111111111111111111111000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000010000000000000000000000011000000000000000000000000000000000000000000000000000000000000000000000011100000000000000000000000000000000000000011100000000000000000000000000011110000000000000011100000000000000000111111100000000000000000000000000011111000000000000111100100000000000001111111100000000000000000000000000011111100000000000111100100000000000000111111000000000000000000000000000111111110000000000111111010000000000000001101000000000000000000000000000111111110000000000111110000000000000000100000000000000000000000000000001111111110000000000111110000000000000100100011000000000000000000000000001111111000000000001111111000000000001011100000000000000000000000000000000111110000000000001111111100000000000001000000000000000000000000000000010111000000000011111111111110000000000000000000000000000000000000000000110000000000000111111111111110000110001100000000000000000000000000000110100100000000000111111111110111000111011100000000000000000000000000000110000000000000000011111111101110001111111111000000000000000000000000011111110000000000000001111111111101111111111111100000000000000000000000111111111000000000000001111001001111111111111111000110000000000000000000111111111100000000000001100010111101111111111111010000000000000000000000111111110111000000000000111111011101011111111111111100000000000000000000111111111110000000000000011111111111111111111111111110000000000000000011111011110111100000000000000001111111111111111111111100001000000011101111111101000111000000000000001100111111111111111111111111100100010111111111111111110110001100001100000110100111111111111111101111111111000011110010011101000110001111110000000001000000101111111111111111110000000000000000011011110000011111110000000000000000100000111110000010100000000000000000000011111100111111110000000011000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
 MAX_BYTES = 256 * 1024
 
 
@@ -69,28 +77,47 @@ class Limiter:
             time.sleep(at - now)
 
 
-def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retries=3, sleep=time.sleep, now=time.time, second_passes=2, second_pass_pause=20):
+def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retries=3, sleep=time.sleep, now=time.time, second_passes=1, second_pass_pause=20, probe=50,
+          gfs_load=None, log=print):
     """Returns the world file as a dict, or raises SystemExit with a reason when too few points came back."""
     limiter = Limiter(rate)
     results, lock, done = {}, threading.Lock(), [0]
     total = len(LATS) * len(LONS)
+    start0 = int(now()) // 3600 * 3600
+    if gfs_load is None:
+        gfs_load = lambda start, h: world_gfs.load(start, h, UA, now=now, sleep=sleep, log=log)
+    grids, cycle = gfs_load(start0, hours)
+    land = [(i, j) for i in range(len(LATS)) for j in range(len(LONS)) if LAND_MASK[i * len(LONS) + j] == '1']
+    # Equator outwards, so the fail-fast probe samples ordinary land, not the Antarctic row.
+    land.sort(key=lambda k: abs(LATS[k[0]]))
 
     refused = set()    # points the route will never serve (400/422): never retried
+    # Fail fast: if the first `probe` points all fail, the route is down (not a busy moment). Stop in about a minute with the
+    # real error instead of retrying 2,520 points until the job's time limit cancels the run with no message.
+    good_count, last_error, stop = [0], [''], threading.Event()
 
     def ask(i, j):
         """Up to `retries` tries for one point; returns the body or None."""
         for attempt in range(retries):
+            if stop.is_set():
+                return None
             limiter.wait()
             try:
                 got = fetch(LATS[i], LONS[j], hours)
                 if valid_point(got, hours):
                     return got
             except urllib.error.HTTPError as e:
+                try:
+                    detail = e.read(300).decode('utf-8', 'replace')
+                except Exception:
+                    detail = ''
+                last_error[0] = 'HTTP %d %s' % (e.code, detail.strip())
                 if e.code in (400, 422):
                     refused.add((i, j))
                     return None
                 sleep(2 * (attempt + 1))
-            except Exception:
+            except Exception as e:
+                last_error[0] = '%s: %s' % (type(e).__name__, e)
                 sleep(2 * (attempt + 1))
         return None
 
@@ -99,16 +126,25 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
         with lock:
             results[(i, j)] = body
             done[0] += 1
+            if body is not None:
+                good_count[0] += 1
+            elif done[0] >= probe and good_count[0] == 0:
+                stop.set()
             if progress and (done[0] % 100 == 0 or done[0] == total):
                 progress(done[0], total)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for f in [pool.submit(job, i, j) for i in range(len(LATS)) for j in range(len(LONS))]:
+        for f in [pool.submit(job, i, j) for i, j in land]:
             f.result()
+    if stop.is_set():
+        msg = 'the first %d points all failed, so the WeatherAPI route is down. Last error: %s' % (probe, last_error[0] or 'invalid answers')
+        if grids is None:
+            raise SystemExit(msg + '. GFS is unavailable too: not writing a file.')
+        log(msg + '. Using GFS for every point.')
 
     # Second pass: one-off failures (a timeout, a busy moment) are asked again after a pause, so a run rarely ends with gaps.
     # Points the route refused are not asked again, and a point that still fails stays unavailable (never filled from a neighbour).
-    for round_ in range(second_passes):
+    for round_ in range(0 if stop.is_set() else second_passes):
         again = [k for k, v in results.items() if v is None and k not in refused]
         if not again:
             break
@@ -118,8 +154,17 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
         for k in sorted(again):
             results[k] = ask(*k)
 
+    calls = sum(1 for b in results.values() if b is not None)
+    gfs_points = []
+    if grids is not None:
+        for i in range(len(LATS)):
+            for j in range(len(LONS)):
+                if results.get((i, j)) is None:
+                    results[(i, j)] = world_gfs.point(grids, cycle, LATS[i], LONS[j], start0, hours)
+                    gfs_points.append(i * len(LONS) + j)
     good = [b for b in results.values() if b is not None]
-    if len(good) < MIN_GOOD_SHARE * total:
+    floor = MIN_GOOD_SHARE if grids is not None else MIN_LAND_ONLY_SHARE
+    if len(good) < floor * total:
         raise SystemExit('only %d of %d points came back: not writing a file' % (len(good), total))
     # one shared start hour: the latest any point started (a point served from an older cache starts earlier and is trimmed)
     start = max(b['startEpoch'] for b in good)
@@ -142,19 +187,21 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
                 fields[code].append(b['fields'][code][off:off + usable])
     return {
         'schema': SCHEMA,
-        'source': 'WeatherAPI.com via the OLWeather Worker (weather-world-point, one lattice point per request)',
+        'source': 'WeatherAPI.com via the OLWeather Worker (land) and NOAA GFS (ocean, and land the route could not serve)',
+        'gfs': cycle.strftime('%Y-%m-%dT%HZ') if cycle is not None else 'unavailable',
+        'gfsPoints': gfs_points,
         'synthetic': False,
         'generatedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now())),
         'startEpoch': start, 'hours': usable, 'stepDegrees': float(STEP),
         'lat0': float(LATS[0]), 'lon0': float(LONS[0]), 'rows': len(LATS), 'cols': len(LONS),
-        'calls': len(good), 'dateLineStandIn': 'the -180 column was fetched at -179.5',
+        'calls': calls, 'dateLineStandIn': 'the -180 column was fetched at -179.5',
         'missingPoints': missing, 'fields': fields,
     }
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--hours', type=int, default=60, help='hourly frames wanted from the current UTC hour (24..72, default 60)')
+    ap.add_argument('--hours', type=int, default=72, help='hourly frames wanted from the current UTC hour (24..72, default 60)')
     ap.add_argument('--rate', type=float, default=4.0, help='requests per second to the Worker (default 4, about 11 minutes)')
     ap.add_argument('--run', action='store_true', help='really call the Worker (default: dry run, no request)')
     ap.add_argument('--out', default='world-grid.json')
@@ -162,7 +209,8 @@ def main():
     if not 24 <= a.hours <= 72:
         raise SystemExit('--hours must be 24..72')
     n = len(LATS) * len(LONS)
-    print('%d points, one Worker request (one WeatherAPI call) each, %.1f per second: about %.0f minutes.' % (n, a.rate, n / a.rate / 60))
+    nl = LAND_MASK.count('1')
+    print('%d points: %d land points, one Worker request (one WeatherAPI call) each, %.1f per second (about %.0f minutes); the rest from NOAA GFS.' % (n, nl, a.rate, nl / a.rate / 60))
     if not a.run:
         print('Dry run only. Add --run to call the Worker.')
         return
@@ -178,3 +226,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
