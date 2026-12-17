@@ -28,6 +28,11 @@ HKO_WARNSUM = 'https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataT
 HKO_WARNINFO = 'https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warningInfo&lang=en'
 # When one source cannot be read in a run, its last good alerts are kept for this long (and never past their own end time), marked stale.
 CARRY_SECONDS = 30 * 60
+TEXT_PINS = 'https://olweather-rc2.olweather-app.workers.dev/api/v1/alerts/text-pins'
+# Government warnings WeatherAPI relayed for places with no official feed (saved by the Worker from calls it already makes). Held back
+# (False) until the app and the website say "Government warning via WeatherAPI" on them instead of "Official alerts, as issued".
+PUBLISH_TEXT_PINS = False
+TEXT_PIN_MAX = 3000
 HK_POINT = [114.17, 22.32]   # Hong Kong warns the whole territory and publishes no shape: the map shows one marker for it.
 SACHET_BASE = 'https://sachet.ndma.gov.in/cap_public_website/'
 SACHET_TTL = 6 * 3600
@@ -414,6 +419,36 @@ def normalize_hko(warnsum, warninfo):
     return out
 
 
+def _pin_kind(event):
+    """WeatherAPI pins only: its English "rain" warnings get the rain icon (the shared word list leaves bare "rain" alone for other sources)."""
+    kind = hazard_kind('WeatherAPI', event)
+    return 'flood' if kind == 'other' and 'rain' in event.lower() else kind
+
+
+def normalize_text_pins(feed):
+    """The Worker's WeatherAPI pins as point alerts: one marker at the place WeatherAPI named, no area drawn. Never labelled official."""
+    pins = feed.get('pins') if isinstance(feed, dict) else None
+    if not isinstance(pins, list):
+        raise ValueError('text pins malformed')
+    out = []
+    for p in pins[:TEXT_PIN_MAX]:
+        if not isinstance(p, dict) or not p.get('id') or not isinstance(p.get('lat'), (int, float)) or not isinstance(p.get('lon'), (int, float)):
+            continue
+        event = str(p.get('event') or 'Weather warning')
+        where = p.get('place') or ''
+        area = ' · '.join(x for x in (str(p.get('area') or ''), str(where)) if x) or None
+        out.append({
+            'id': 'wapin:%s:%.1f,%.1f' % (p['id'], p['lat'], p['lon']), 'source': 'WeatherAPI', 'issuer': 'Government warning via WeatherAPI',
+            'event': event, 'kind': _pin_kind(event), 'severity': p.get('severity') or 'Unknown',
+            'urgency': p.get('urgency') or 'Unknown', 'certainty': p.get('certainty') or 'Unknown', 'onset': p.get('starts'), 'ends': p.get('ends'),
+            'headline': event, 'area': area, 'summary': str(p.get('message') or '')[:420], 'instruction': None,
+            'url': 'https://www.weatherapi.com/', 'polygons': [], 'zoneIds': [], 'zonesTotal': 0,
+            'point': [round(float(p['lon']), 3), round(float(p['lat']), 3)], 'shape': 'point', 'level': None,
+            'credit': 'Government warning relayed by WeatherAPI.com; not an official OLWeather source',
+        })
+    return out
+
+
 def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
     # A hard wall-clock limit: socket timeouts apply per step (connect, TLS, each read), and SMN Mexico was seen hanging for minutes.
     # The download runs in a daemon thread that is abandoned at the limit, so it can neither hold up this run nor its exit.
@@ -598,6 +633,13 @@ class AlertsService:
             except Exception as error:
                 sources[feed['source']] = {'ok': False, 'error': str(error)[:120], 'count': 0}
         self.cap_docs.save()
+        if PUBLISH_TEXT_PINS:
+            try:
+                items = normalize_text_pins(self.fetch(TEXT_PINS, 30))
+                alerts += items
+                sources['WeatherAPI'] = {'ok': True, 'count': len(items), 'ownShape': 0}
+            except Exception as error:
+                sources['WeatherAPI'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
         # Germany (DWD) and Ireland (Met Eireann): a failed, malformed or stale answer is a failure of the source, never "no warnings".
         try:
             items = de_ie.dwd_alerts(self.fetch, simplify, _clock())
