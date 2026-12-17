@@ -850,6 +850,22 @@ class CapFeedTests(unittest.TestCase):
     def test_only_brazil_is_published_for_now(self):
         self.assertEqual(capf.PUBLISHED, {'INMET'})   # SAWS: terms; SMN Mexico: index too slow
 
+    def test_brazil_file_has_only_inmet_warnings_with_polygons(self):
+        poly = [[[[-47.0, -15.0], [-46.0, -15.0], [-46.0, -16.0], [-47.0, -15.0]]]]
+        state = {'fetchedAt': '2026-12-17T06:00:00Z', 'sources': {'INMET': {'ok': True, 'count': 2}},
+                 'alerts': [{'id': 'inmet:1', 'source': 'INMET', 'event': 'Tempestade', 'severity': 'Moderate', 'polygons': poly, 'zoneIds': []},
+                            {'id': 'inmet:2', 'source': 'INMET', 'event': 'x', 'polygons': []},
+                            {'id': 'nws:1', 'source': 'NWS', 'event': 'Flood', 'polygons': poly}]}
+        out = build.build_br_file(state)
+        self.assertEqual(out['schema'], 'olweather.alerts-br.v1')
+        self.assertEqual(out['generatedAt'], '2026-12-17T06:00:00Z')
+        self.assertTrue(out['source']['ok'])
+        self.assertEqual([a['id'] for a in out['alerts']], ['inmet:1'])
+        self.assertEqual(out['alerts'][0]['polygons'], poly)
+        self.assertNotIn('zoneIds', out['alerts'][0])
+        self.assertFalse(build.build_br_file({'alerts': []})['source']['ok'])   # INMET not read: the Worker reports unavailable
+        self.assertEqual(kvw.KEY_HEARTBEATS['alerts-br'], 20 * 60)
+
     def test_malformed_index_raises(self):
         with self.assertRaises(ValueError):
             capf.feed_alerts(capf.FEEDS[1], lambda *a, **k: 'not a feed', capf.CapDocCache(tempfile.gettempdir() + '/none'), svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)

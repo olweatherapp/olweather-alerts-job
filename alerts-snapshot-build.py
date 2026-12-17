@@ -119,12 +119,25 @@ def compact(state):
             'sources': srcs, 'shapes': shapes, 'alerts': alerts}
 
 
+BR_FIELDS = ('id', 'issuer', 'event', 'kind', 'severity', 'urgency', 'certainty', 'onset', 'ends', 'headline', 'area', 'summary',
+             'instruction', 'url', 'credit', 'polygons')
+
+
+def build_br_file(state):
+    """The Brazil file the Worker reads for a place in Brazil: the same INMET warnings as the map file, only Brazil's, with their own
+    polygons ([lon, lat] rings). About 15 KB, so the Worker never parses the whole world file. `source` says whether INMET was read."""
+    alerts = [{k: a.get(k) for k in BR_FIELDS} for a in (state.get('alerts') or []) if a.get('source') == 'INMET' and a.get('polygons')]
+    return {'schema': 'olweather.alerts-br.v1', 'generatedAt': state.get('fetchedAt'),
+            'source': (state.get('sources') or {}).get('INMET') or {'ok': False}, 'alerts': alerts}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--from-url')
     ap.add_argument('--from-file')
     ap.add_argument('--out', required=True)
     ap.add_argument('--out-full', help='also write the full snapshot the website Earth-Lens reads (KV key alerts)')
+    ap.add_argument('--out-br', help='also write the small Brazil file (INMET warnings with their polygons) the Worker reads (KV key alerts-br)')
     ap.add_argument('--out-de', help='also write the small Germany file the Worker reads for a place in Germany (KV key alerts-de)')
     args = ap.parse_args()
     if args.from_url:
@@ -154,6 +167,10 @@ def main():
         de_text = json.dumps(alerts_de_ie.build_de_file(de_inputs['alerts'], de_inputs['source'], state.get('fetchedAt')), separators=(',', ':'), ensure_ascii=False)
         pathlib.Path(args.out_de).write_text(de_text, encoding='utf-8')
         print(f'wrote {args.out_de}: {len(de_text) / 1024:.0f} KB')
+    if args.out_br:
+        br_text = json.dumps(build_br_file(state), separators=(',', ':'), ensure_ascii=False)
+        pathlib.Path(args.out_br).write_text(br_text, encoding='utf-8')
+        print(f'wrote {args.out_br}: {len(br_text) / 1024:.0f} KB')
     print(f"wrote {args.out}: {len(text) / 1024:.0f} KB, {len(out['alerts'])} alerts of {len(state.get('alerts') or [])}, {len(out['shapes'])} shapes")
 
 

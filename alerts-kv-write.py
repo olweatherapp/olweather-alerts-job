@@ -17,7 +17,8 @@ import argparse, hashlib, json, os, pathlib, re, sys, time, urllib.error, urllib
 
 HEARTBEAT_SECONDS = 20 * 60
 # The Germany file is read by the Worker, which treats a file older than 30 minutes as unavailable; a 10-minute heartbeat keeps a quiet day safely inside that.
-KEY_HEARTBEATS = {'alerts-de': 10 * 60}
+# The Brazil file: the Worker treats it as unavailable after 45 minutes; a 20-minute heartbeat (72 writes a day at most) stays inside that.
+KEY_HEARTBEATS = {'alerts-de': 10 * 60, 'alerts-br': 20 * 60}
 VOLATILE = {'generatedAt', 'fetchedAt'}
 EDIT_GAP_SECONDS = 15 * 60
 
@@ -109,6 +110,7 @@ def main():
     ap.add_argument('--compact', required=True)
     ap.add_argument('--full', required=True)
     ap.add_argument('--state', default='alerts-cache/kv-last-write.json')
+    ap.add_argument('--br', help='the small Brazil file (KV key alerts-br); written only when given and present')
     ap.add_argument('--de', help='the small Germany file (KV key alerts-de); written only when given and present')
     args = ap.parse_args()
     token, account, namespace = (os.environ.get(n, '') for n in ('CF_TOKEN', 'CF_ACCOUNT', 'CF_KV'))
@@ -117,6 +119,8 @@ def main():
     pairs = [('alerts-compact', args.compact), ('alerts', args.full)]
     if args.de and pathlib.Path(args.de).exists():
         pairs.append(('alerts-de', args.de))
+    if args.br and pathlib.Path(args.br).exists():
+        pairs.append(('alerts-br', args.br))
     run(pairs, args.state, account, namespace, token)
 
 
