@@ -866,6 +866,23 @@ class CapFeedTests(unittest.TestCase):
         self.assertFalse(build.build_br_file({'alerts': []})['source']['ok'])   # INMET not read: the Worker reports unavailable
         self.assertEqual(kvw.KEY_HEARTBEATS['alerts-br'], 20 * 60)
 
+    def test_weatherapi_pins_are_points_never_official_and_held_back(self):
+        self.assertFalse(svc.PUBLISH_TEXT_PINS)   # until the app and the website say "Government warning via WeatherAPI"
+        out = svc.normalize_text_pins({'pins': [
+            {'id': 'weatherapi:ab12', 'lat': 43.77, 'lon': 11.25, 'place': 'Florence, Tuscany, Italy', 'event': 'Moderate rain warning',
+             'severity': 'Moderate', 'area': 'Toscana', 'message': 'Heavy rain.', 'starts': '2026-12-17T06:00:00.000Z', 'ends': '2026-12-18T22:59:00.000Z'},
+            {'id': 'bad'},
+        ]})
+        self.assertEqual(len(out), 1)
+        a = out[0]
+        self.assertEqual((a['shape'], a['point'], a['polygons']), ('point', [11.25, 43.77], []))
+        self.assertEqual(a['source'], 'WeatherAPI')
+        self.assertNotIn('fficial', a['issuer'])
+        self.assertEqual(a['kind'], 'flood')
+        self.assertIn('Toscana', a['area'])
+        with self.assertRaises(ValueError):
+            svc.normalize_text_pins({'error': 'x'})
+
     def test_malformed_index_raises(self):
         with self.assertRaises(ValueError):
             capf.feed_alerts(capf.FEEDS[1], lambda *a, **k: 'not a feed', capf.CapDocCache(tempfile.gettempdir() + '/none'), svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)
