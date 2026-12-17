@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+    <identifier>avisossmn-lluvias-517</identifier>
+    <sender>smn.conagua.gob.mx</sender>
+    <sent>2026-12-15T10:00:00-06:00</sent>
+    <status>Actual</status>
+    <msgType>Alert</msgType>
+    <scope>Public</scope>
+    <code>01</code>
+    <info>
+        <language>es-MX</language>
+        <category>Met</category>
+        <event>Aviso de Lluvias</event>
+        <responseType>Execute</responseType>
+        <urgency>Future</urgency>
+        <severity>Severe</severity>
+        <certainty>Possible</certainty>
+        <effective>2026-12-15T10:00:00-06:00</effective>
+        <expires>2026-12-16T06:00:00-06:00</expires>
+        <senderName>Servicio Meteorológico Nacional</senderName>
+        <headline>Frente frío núm. 12</headline>
+        <description>Lluvias intensas (75 a 150 mm) y descargas eléctricas.</description>
+        <instruction>Extremar precauciones a la población en general en las zonas de los estados mencionados y atender las recomendaciones emitidas por las autoridades del Sistema Nacional de Protección Civil, en cada entidad.</instruction>
+        <web>https://smn.conagua.gob.mx/</web>
+        <contact>webmaster.smn@conagua.gob.mx</contact>
+        <parameter>
+            <valueName>Elaboró</valueName>
+            <value>Araceli  García Cruz</value>
+        </parameter>
+        <parameter>
+            <valueName>Revisó</valueName>
+            <value>Juan Carlos Ayala</value>
+        </parameter>
+        <parameter>
+            <valueName>layer:Google:Region:0.1</valueName>
+            <value>Golfo de México, Pacifico Sur, Mesa de Norte</value>
+        </parameter>
+        <area>
+            <areaDesc>QROO, YUC</areaDesc>
+            <polygon>21.29961,-88.31909 20.94605,-88.27515 20.84855,-88.03894 20.86306,-87.20398 21.04261,-87.06940 21.43174,-87.17926 21.41640,-87.22870 21.42151,-87.33307 21.45715,-87.46616 21.45715,-87.46640 21.45687,-87.46695 21.45677,-87.46746 21.45673,-87.46791 21.45672,-87.46847 21.45667,-87.46917 21.45663,-87.46952 21.45663,-87.46952 21.45681,-87.46993 21.45690,-87.47053 21.45690,-87.47053 21.45690,-87.47086 21.45690,-87.47086 21.45695,-87.47119 21.45695,-87.47119 21.45699,-87.47213 21.45699,-87.47213 21.45709,-87.47244 21.45720,-87.47282 21.45720,-87.47282 21.45723,-87.47324 21.45723,-87.47324 21.45734,-87.47350 21.45749,-87.47386 21.45760,-87.47410 21.45769,-87.47471 21.45783,-87.47501 21.45797,-87.47546 21.45797,-87.47547 21.45793,-87.47607 21.45793,-87.47607 21.45804,-87.47639 21.45822,-87.47663 21.45840,-87.47688 21.45840,-87.47688 21.45844,-87.47733 21.45844,-87.47733 21.45844,-87.47774 21.45844,-87.47774 21.45853,-87.47789 21.45861,-87.47813 21.45886,-87.47854 21.45910,-87.47900 21.45938,-87.47955 21.45952,-87.47976 21.45967,-87.48002 21.45980,-87.48031 21.45997,-87.48057 21.46012,-87.48077 21.46027,-87.48097 21.46051,-87.48122 21.46083,-87.48163 21.46140,-87.48208 21.46141,-87.48210 21.47519,-87.53357 21.52375,-87.76154 21.59783,-87.96753 21.61570,-88.13782 21.29961,-88.31909</polygon>
+        </area>
+    </info>
+</alert>
