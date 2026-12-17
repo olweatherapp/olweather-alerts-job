@@ -9,11 +9,12 @@ Anything that cannot be fetched stays unavailable.
 
 Run as a module of work/earthlens-server.py (AlertsService.start()). Cache: work/alerts-cache/zones.json (zone polygons, 14 days).
 """
-import json, math, re, threading, time, urllib.request, urllib.error
+import gzip, io, json, math, re, threading, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import alerts_de_ie as de_ie
+import alerts_cap_feeds as cap_feeds
 
 import os as _os
 # NOAA and MET Norway ask for an identifying User-Agent with a way to reach the operator; override in the job with ALERTS_USER_AGENT.
@@ -46,16 +47,17 @@ def hazard_kind(source, event, type_code=None):
                 '8': 'fire', '9': 'ground', '10': 'flood', '11': 'flood', '12': 'flood'}.get(n, 'other')
     def has(*words):
         return any(w in t for w in words)
-    if has('tsunami', 'earthquake', 'seismic'): return 'quake'
-    if has('hurricane', 'typhoon', 'cyclone', 'tropical'): return 'cyclone'
-    if has('tornado', 'thunder', 'hail'): return 'thunder'
-    if has('flood', 'storm surge', 'surf', 'rip current', 'seiche', 'tidal'): return 'flood'
-    if has('blizzard', 'snow', 'winter', 'ice', 'freez', 'frost', 'wind chill', 'sleet', 'squall'): return 'winter'
-    if has('heat'): return 'heat'
-    if has('red flag', 'fire', 'wildfire'): return 'fire'
-    if has('fog', 'smoke', 'dust', 'haze', 'visibility', 'air quality', 'ashfall', 'volcan'): return 'haze'
-    if has('avalanche', 'landslide', 'debris', 'mudslide'): return 'ground'
-    if has('wind', 'gale', 'storm warning', 'small craft', 'brisk', 'squall'): return 'wind'
+    # English, plus the Portuguese (INMET) and Spanish (SMN Mexico) words those feeds use.
+    if has('tsunami', 'earthquake', 'seismic', 'sismo', 'terremoto'): return 'quake'
+    if has('hurricane', 'typhoon', 'cyclone', 'tropical', 'huracán', 'huracan', 'ciclón', 'ciclon', 'ciclone'): return 'cyclone'
+    if has('tornado', 'thunder', 'hail', 'tempestade', 'tormenta', 'granizo', 'eléctrica', 'electrica'): return 'thunder'
+    if has('flood', 'storm surge', 'surf', 'rip current', 'seiche', 'tidal', 'chuva', 'lluvia', 'inunda', 'alagamento', 'oleaje', 'mar de fondo'): return 'flood'
+    if has('blizzard', 'snow', 'winter', 'ice', 'freez', 'frost', 'wind chill', 'sleet', 'squall', 'neve', 'nieve', 'geada', 'helada', 'frente frío', 'frente frio', 'frío', 'frio'): return 'winter'
+    if has('heat', 'calor', 'onda de calor', 'temperatura máxima', 'temperaturas máximas'): return 'heat'
+    if has('red flag', 'fire', 'wildfire', 'incêndio', 'incendio', 'umidade', 'baixa umidade'): return 'fire'
+    if has('fog', 'smoke', 'dust', 'haze', 'visibility', 'air quality', 'ashfall', 'volcan', 'neblina', 'niebla', 'poeira', 'polvo'): return 'haze'
+    if has('avalanche', 'landslide', 'debris', 'mudslide', 'deslizamento', 'deslave'): return 'ground'
+    if has('wind', 'gale', 'storm warning', 'small craft', 'brisk', 'squall', 'vento', 'viento', 'vendaval'): return 'wind'
     return 'other'
 
 
@@ -413,13 +415,49 @@ def normalize_hko(warnsum, warninfo):
 
 
 def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
-    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': accept})
+    # A hard wall-clock limit: socket timeouts apply per step (connect, TLS, each read), and SMN Mexico was seen hanging for minutes.
+    # The download runs in a daemon thread that is abandoned at the limit, so it can neither hold up this run nor its exit.
+    box = {}
+    def run():
+        try:
+            box['ok'] = _get_json_inner(url, timeout, accept)
+        except BaseException as error:
+            box['error'] = error
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout + 5)
+    if worker.is_alive():
+        raise TimeoutError('no answer within %ss: %s' % (timeout, url[:80]))
+    if 'error' in box:
+        raise box['error']
+    return box['ok']
+
+
+def _get_json_inner(url, timeout, accept):
+    # gzip: SMN Mexico's index takes 212 s plain and 1.4 s compressed. `timeout` limits each socket read only, so a server that
+    # trickles bytes is also cut at a total deadline of the same length.
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': accept, 'Accept-Encoding': 'gzip'})
     limit = 12 * 1024 * 1024
+    deadline = time.monotonic() + timeout
     with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw = response.read(limit + 1)
         headers = {k.lower(): v for k, v in response.headers.items()}
+        chunks, size = [], 0
+        while size <= limit:
+            if time.monotonic() > deadline:
+                raise TimeoutError('download took longer than %ss' % timeout)
+            chunk = response.read1(65536)   # whatever has arrived: read() would wait for the full 64 KB and miss the deadline
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        raw = b''.join(chunks)
     if len(raw) > limit:
         raise ValueError('response too large')
+    if headers.get('content-encoding', '').lower() == 'gzip':
+        raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('response too large')
+        headers.pop('content-encoding', None)
     if accept == de_ie.RAW_ACCEPT:
         return {'body': raw, 'headers': headers}   # the German and Irish feeds need the bytes and the file's own date headers
     return raw.decode('utf-8', 'replace') if 'xml' in accept else json.loads(raw)
@@ -442,6 +480,7 @@ class AlertsService:
         self._load_cache()
         self._load_sachet_cache()
         self._load_last_good()
+        self.cap_docs = cap_feeds.CapDocCache(self.cache_dir)
 
     # --- cache
     def _load_cache(self):
@@ -548,6 +587,17 @@ class AlertsService:
             sources['HKO'] = {'ok': True, 'count': len(items), 'ownShape': 0}
         except Exception as error:
             sources['HKO'] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        # Brazil (INMET), Mexico (SMN) and South Africa (SAWS): official CAP files with the warned area as a polygon. Each source on its own,
+        # so one failing feed is reported unavailable (carry_forward) without touching the others.
+        # SAWS is held: its CAP files say <scope>Restricted</scope> (not for public redistribution) until its terms are confirmed.
+        for feed in (f for f in cap_feeds.FEEDS if f['source'] in cap_feeds.PUBLISHED):
+            try:
+                items = cap_feeds.feed_alerts(feed, self.fetch, self.cap_docs, parse_polygon_xml, hazard_kind)
+                alerts += items
+                sources[feed['source']] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+            except Exception as error:
+                sources[feed['source']] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        self.cap_docs.save()
         # Germany (DWD) and Ireland (Met Eireann): a failed, malformed or stale answer is a failure of the source, never "no warnings".
         try:
             items = de_ie.dwd_alerts(self.fetch, simplify, _clock())

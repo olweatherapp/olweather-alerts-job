@@ -755,5 +755,111 @@ class KvWrite(unittest.TestCase):
                 kvw.run([('alerts-compact', tmp / 'ok.json')], tmp / 's.json', '../evil', 'b' * 32, 'tok')
 
 
+
+# ---------------------------------------------------------------- Brazil (INMET), Mexico (SMN), South Africa (SAWS): real files saved 2026-12-17
+import alerts_cap_feeds as capf   # noqa: E402
+from datetime import datetime as _dt, timezone as _tz   # noqa: E402
+CAP_NOW = _dt(2026, 12, 17, 9, 0, tzinfo=_tz.utc)
+
+
+def _fix(name):
+    return (FIX / name).read_text(encoding='utf-8')
+
+
+class CapFeedTests(unittest.TestCase):
+    def test_each_real_cap_file_gives_its_own_polygon_in_lon_lat(self):
+        for name, lon_range, lat_range in (('inmet_cap_2026-12-17.xml', (-75, -30), (-35, 6)),
+                                           ('smn_mexico_cap_2026-12-17.xml', (-119, -85), (14, 33)),
+                                           ('saws_cap_2026-12-17.xml', (16, 33), (-35, -22))):
+            doc = capf.parse_cap_doc(_fix(name), svc.parse_polygon_xml)
+            self.assertTrue(doc and doc['polygons'], name)
+            lon, lat = doc['polygons'][0][0][0]
+            self.assertTrue(lon_range[0] <= lon <= lon_range[1] and lat_range[0] <= lat <= lat_range[1], (name, lon, lat))
+            self.assertTrue(doc['identifier'] and doc['expires'] and doc['event'], name)
+
+    def test_saws_newer_file_of_the_same_warning_replaces_the_older(self):
+        new = _fix('saws_cap_2026-12-17.xml')   # real 2026-12-16 update; its 2026-12-15 forerunner has the same 32-hex key
+        old = new.replace('2026.12.16.10.09.00', '2026.12.15.14.06.40').replace('<sent>2026-12-16T10:09:00', '<sent>2026-12-15T14:06:40')
+        index = ('<rss><channel><item><link>http://www.weathersa.co.za/Documents/Warnings/FS_A_20261216_101158.xml</link></item>'
+                 '<item><link>http://www.weathersa.co.za/Documents/Warnings/FS_B_20261215_140650.xml</link></item></channel></rss>')
+        fetch = lambda url, *a: index if 'RssFeed' in url else (new if 'FS_A' in url else old)
+        with tempfile.TemporaryDirectory() as d:
+            out = capf.feed_alerts(capf.FEEDS[2], fetch, capf.CapDocCache(d), svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)
+        self.assertEqual([a['id'] for a in out], ['saws:9d01eda6afc2c1f3771c44df8da10c9a2026.12.16.10.09.00'])
+        self.assertEqual(out[0]['kind'], 'thunder')
+
+    def test_replaced_cancelled_expired_and_repeated_warnings_are_dropped(self):
+        base = {'msgType': 'Alert', 'references': [], 'expires': '2026-12-18T00:00:00Z', 'sent': '2026-12-17T00:00:00Z'}
+        docs = [dict(base, identifier='old'), dict(base, identifier='new', msgType='Update', references=['old']),
+                dict(base, identifier='gone', msgType='Cancel'), dict(base, identifier='past', expires='2026-12-17T08:00:00Z'),
+                dict(base, identifier='twice', sent='2026-12-16T00:00:00Z'), dict(base, identifier='twice', sent='2026-12-17T01:00:00Z', event='newest')]
+        kept = capf.current_docs(docs, CAP_NOW)
+        self.assertEqual(sorted(d['identifier'] for d in kept), ['new', 'twice'])
+        self.assertEqual([d.get('event') for d in kept if d['identifier'] == 'twice'], ['newest'])
+
+    def test_index_opens_only_recent_or_unfinished_entries_on_allowed_hosts(self):
+        inmet = capf.index_links('inmet', _fix('inmet_rss_2026-12-17.xml'), CAP_NOW)
+        self.assertTrue(inmet and all(u.startswith('https://apiprevmet3.inmet.gov.br/') for u in inmet))
+        saws = capf.index_links('saws', _fix('saws_rss_2026-12-17.xml'), CAP_NOW)
+        self.assertTrue(all(u.startswith('https://www.weathersa.co.za/') for u in saws))
+        self.assertFalse(any('2025' in u for u in saws))   # last year's files are never opened
+        mx = capf.index_links('atom', _fix('smn_mexico_atom_2026-12-17.xml'), CAP_NOW)
+        self.assertTrue(mx and all(u.startswith('https://smn.conagua.gob.mx/') for u in mx))
+        self.assertEqual(capf.index_links('saws', '<item><link>https://evil.example/x_20261217_000000.xml</link></item>', CAP_NOW), [])
+
+    def test_feed_reads_each_cap_once_then_from_cache_and_failure_raises(self):
+        calls = []
+        cap = _fix('smn_mexico_cap_2026-12-17.xml').replace('2026-12-16T06:00:00-06:00', '2026-12-18T06:00:00-06:00')
+        def fetch(url, timeout=30, accept=''):
+            calls.append(url)
+            return _fix('smn_mexico_atom_2026-12-17.xml') if url.endswith('cap.php') else cap
+        feed = capf.FEEDS[1]
+        with tempfile.TemporaryDirectory() as d:
+            cache = capf.CapDocCache(d)
+            first = capf.feed_alerts(feed, fetch, cache, svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)
+            n = len(calls)
+            again = capf.feed_alerts(feed, fetch, cache, svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)
+        self.assertTrue(first and first[0]['polygons'] and first[0]['shape'] == 'official')
+        self.assertEqual(first[0]['source'], 'SMN Mexico')
+        self.assertEqual(first[0]['kind'], 'flood')   # "Aviso de Lluvias"
+        self.assertEqual(len(again), len(first))
+        self.assertEqual(len(calls) - n, 0)           # second run: nothing (SMN's slow index is reused for 15 min, CAP files cached)
+
+    def test_slow_index_reused_then_refetched_and_old_copy_expires(self):
+        feed = capf.FEEDS[1]
+        self.assertTrue(feed.get('slow'))
+        calls = []
+        def ok(url, timeout=30, accept=''):
+            calls.append(timeout)
+            return '<feed>new</feed>'
+        def down(*a, **k):
+            raise TimeoutError('slow')
+        with tempfile.TemporaryDirectory() as d:
+            cache = capf.CapDocCache(d)
+            self.assertEqual(capf._index(feed, ok, cache), '<feed>new</feed>')
+            self.assertEqual(calls, [90])                                     # one fetch, 90 s allowed
+            self.assertEqual(capf._index(feed, down, cache), '<feed>new</feed>')   # fresh copy: no fetch
+            cache.docs['index:' + feed['index']]['t'] -= 20 * 60
+            self.assertEqual(capf._index(feed, down, cache), '<feed>new</feed>')   # due, fetch fails, 20 min copy used
+            cache.docs['index:' + feed['index']]['t'] -= 50 * 60
+            with self.assertRaises(TimeoutError):
+                capf._index(feed, down, cache)                                # over 1 h: reported unavailable
+            cache.save()
+            self.assertIn('index:' + feed['index'], capf.CapDocCache(d).docs)  # survives between runs
+
+    def test_only_brazil_is_published_for_now(self):
+        self.assertEqual(capf.PUBLISHED, {'INMET'})   # SAWS: terms; SMN Mexico: index too slow
+
+    def test_malformed_index_raises(self):
+        with self.assertRaises(ValueError):
+            capf.feed_alerts(capf.FEEDS[1], lambda *a, **k: 'not a feed', capf.CapDocCache(tempfile.gettempdir() + '/none'), svc.parse_polygon_xml, svc.hazard_kind, CAP_NOW)
+
+    def test_portuguese_and_spanish_events_get_icons(self):
+        self.assertEqual(svc.hazard_kind('INMET', 'Tempestade'), 'thunder')
+        self.assertEqual(svc.hazard_kind('INMET', 'Acumulado de Chuva'), 'flood')
+        self.assertEqual(svc.hazard_kind('SMN Mexico', 'Aviso de Lluvias'), 'flood')
+        self.assertEqual(svc.hazard_kind('INMET', 'Onda de Calor'), 'heat')
+        self.assertEqual(svc.hazard_kind('NWS', 'Winter Storm Warning'), 'winter')   # English unchanged
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
