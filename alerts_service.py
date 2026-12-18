@@ -31,7 +31,7 @@ CARRY_SECONDS = 30 * 60
 TEXT_PINS = 'https://olweather-rc2.olweather-app.workers.dev/api/v1/alerts/text-pins'
 # Government warnings WeatherAPI relayed for places with no official feed (saved by the Worker from calls it already makes). Held back
 # (False) until the app and the website say "Government warning via WeatherAPI" on them instead of "Official alerts, as issued".
-PUBLISH_TEXT_PINS = False
+PUBLISH_TEXT_PINS = True
 TEXT_PIN_MAX = 3000
 HK_POINT = [114.17, 22.32]   # Hong Kong warns the whole territory and publishes no shape: the map shows one marker for it.
 SACHET_BASE = 'https://sachet.ndma.gov.in/cap_public_website/'
