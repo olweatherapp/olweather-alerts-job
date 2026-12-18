@@ -867,7 +867,7 @@ class CapFeedTests(unittest.TestCase):
         self.assertEqual(kvw.KEY_HEARTBEATS['alerts-br'], 20 * 60)
 
     def test_weatherapi_pins_are_points_never_official_and_held_back(self):
-        self.assertFalse(svc.PUBLISH_TEXT_PINS)   # until the app and the website say "Government warning via WeatherAPI"
+        self.assertTrue(svc.PUBLISH_TEXT_PINS)   # on since 2026-12-18: the app (5.5.0) and the website say "Government warning via WeatherAPI"
         out = svc.normalize_text_pins({'pins': [
             {'id': 'weatherapi:ab12', 'lat': 43.77, 'lon': 11.25, 'place': 'Florence, Tuscany, Italy', 'event': 'Moderate rain warning',
              'severity': 'Moderate', 'area': 'Toscana', 'message': 'Heavy rain.', 'starts': '2026-12-17T06:00:00.000Z', 'ends': '2026-12-18T22:59:00.000Z'},
