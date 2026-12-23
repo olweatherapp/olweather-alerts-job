@@ -1,0 +1,93 @@
+# Refreshes the saved world forecast file four times a day (every 6 hours) and writes it to Cloudflare KV key `world-grid`.
+# Land points (838) are one WeatherAPI call each, made by the OLWeather Worker (which holds the key; no key here). Ocean points, and any
+# land point the Worker cannot serve, come from NOAA GFS (public domain): WeatherAPI answers open ocean with 1006 since 2026-12-04.
+# Same safety rules as the alerts job: no pull_request trigger, no token rights for GITHUB_TOKEN, pinned actions, nothing from npm,
+# secrets only in the KV write steps. A run that gets too few points writes nothing, so the previous file stays.
+# Air quality rides on the same land-point answers (no extra call) and goes to its own KV key `world-aqi` after the world file is written;
+# its steps can never block or undo the world-grid upload.
+name: world-grid
+on:
+  schedule:
+    - cron: '17 5,11,17,23 * * *'   # every 6 h, about 5 h after each GFS cycle (00/06/12/18 UTC) is published
+  workflow_dispatch: {}
+permissions: {}
+concurrency:
+  group: world-grid
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1 (Node 24)
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0 (Node 24)
+        with:
+          python-version: '3.12'
+      - name: Install the GRIB reader for NOAA GFS (pinned, wheels only)
+        run: "python -m pip install --disable-pip-version-check --only-binary=:all: pygrib==2.1.8 numpy==2.5.5"
+      - name: Self-test (no network)
+        run: python world-sampler-point-tests.py
+      - name: Build the world file (838 land points from WeatherAPI, the rest from NOAA GFS; about 5 minutes)
+        env:
+          WORLD_SAMPLER_USER_AGENT: OLWeather-world-sampler/1.0 (+https://olweather.com/contact)
+        run: python world-sampler-point.py --run --hours 72 --out world-grid.json
+      - name: Check the file before it is used
+        run: |
+          python - <<'PY'
+          import json, sys
+          d = json.load(open('world-grid.json', encoding='utf-8'))
+          ok = (d.get('schema') == 'olweather.earthlens.world-grid.v1' and d.get('synthetic') is False and d.get('rows') == 35 and d.get('cols') == 72
+                and d.get('hours', 0) >= 24
+                and len(d.get('missingPoints', [])) <= (1800 if d.get('gfs') == 'unavailable' else 50) and set(d.get('fields', {})) >= {'t','h','uv','p','ws','wd','c','r'})
+          size = len(open('world-grid.json','rb').read())
+          print('hours', d.get('hours'), 'missing', len(d.get('missingPoints', [])), 'gfs', d.get('gfs'), 'gfsPoints', len(d.get('gfsPoints', [])), 'bytes', size)
+          sys.exit(0 if ok and 1_000_000 < size < 20_000_000 else 'file failed the checks: not uploading')
+          PY
+      - name: Write to Cloudflare KV
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_KV: ${{ secrets.EARTHLENS_KV_NAMESPACE_ID }}
+        run: |
+          set +x
+          curl -sS --fail-with-body --proto '=https' --tlsv1.2 -X PUT \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+            --data-binary "@world-grid.json" \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/storage/kv/namespaces/${CF_KV}/values/world-grid" > /dev/null
+      - name: Check the air-quality file before it is used
+        id: aqicheck
+        if: ${{ !cancelled() && hashFiles('world-aqi.json') != '' }}
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import json, math, sys, time, calendar
+          raw = open('world-aqi.json', 'rb').read()
+          d = json.loads(raw)
+          pts = d.get('points')
+          num = lambda v: v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0)
+          rows_ok = isinstance(pts, list) and 0 < len(pts) <= 2520 and all(isinstance(r, list) and len(r) == 8 and all(num(v) for v in r[2:])
+                    and any(v is not None for v in r[2:]) for r in pts)
+          gen = calendar.timegm(time.strptime(d.get('generatedAt', ''), '%Y-%m-%dT%H:%M:%SZ')) if isinstance(d.get('generatedAt'), str) else 0
+          # fresh = written by this run: under 45 min old (the job's 30 min time limit plus margin), and not in the future
+          fresh = -300 <= time.time() - gen <= 45 * 60
+          ok = d.get('schema') == 'olweather.earthlens.world-aqi.v1' and rows_ok and fresh and len(raw) < 200 * 1024
+          print('aqi points', len(pts) if isinstance(pts, list) else None, 'bytes', len(raw), 'generatedAt', d.get('generatedAt'), 'fresh', fresh)
+          sys.exit(0 if ok else 'air-quality file failed the checks: not uploading it')
+          PY
+      - name: Write air quality to Cloudflare KV
+        if: ${{ !cancelled() && steps.aqicheck.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_KV: ${{ secrets.EARTHLENS_KV_NAMESPACE_ID }}
+        run: |
+          set +x
+          curl -sS --fail-with-body --proto '=https' --tlsv1.2 -X PUT \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+            --data-binary "@world-aqi.json" \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/storage/kv/namespaces/${CF_KV}/values/world-aqi" > /dev/null

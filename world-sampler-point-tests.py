@@ -1,5 +1,5 @@
 """Tests for world-sampler-point.py with a fake route (no network). Run: python world-sampler-point-tests.py"""
-import importlib.util, json, sys, urllib.error
+import importlib.util, json, sys, time, urllib.error
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('sampler', Path(__file__).with_name('world-sampler-point.py'))
@@ -172,4 +172,41 @@ check('after the budget no more WeatherAPI requests; GFS fills the rest and the 
 # the file is the shape the app and website parse
 json.dumps(w)
 check('the file is plain JSON', True)
+
+# air quality: rides on the points already fetched (the Worker's `aq`), never an extra request, written as a separate small file
+AQ = {'pm25': 12.34, 'pm10': 20, 'o3': 55.04, 'no2': 3.7, 'so2': 1.15, 'co': 233.61}
+aq_calls = []
+def with_aq(lat, lon, hours):
+    aq_calls.append((lat, lon))
+    b = point(lat, lon)
+    if (lat, lon) == (45, 10):
+        b['aq'] = AQ
+    elif (lat, lon) == (0, 20):
+        b['aq'] = {'pm25': None, 'pm10': 'x', 'o3': -1, 'no2': float('nan'), 'so2': True, 'co': 250}
+    elif (lat, lon) == (20, 20):
+        b['aq'] = {'pm25': None}                  # nothing usable: not listed
+    elif (lat, lon) == (25, 20):
+        b['aq'] = 'junk'                          # malformed: ignored, the point still counts
+    return b
+rows = []
+wa = run(with_aq, aq_out=rows)
+check('air quality adds no request (one per land point, as without it)', len(aq_calls) == LAND and len(set(aq_calls)) == LAND)
+check('a malformed aq never fails a point or the world file', wa['missingPoints'] == [] and wa['calls'] == LAND and idx_of(25, 20) not in wa['gfsPoints'])
+check('the world file has no air quality in it', 'aq' not in json.dumps(wa) and 'points' not in wa)
+check('only points with a usable value are listed, in lattice order', [r[:2] for r in rows] == [[0, 20], [45, 10]])
+check('row is lat, lon, pm2_5, pm10, o3, no2, so2, co rounded to 1 decimal', rows[1] == [45, 10, 12.3, 20.0, 55.0, 3.7, 1.1, 233.6] or rows[1] == [45, 10, 12.3, 20.0, 55.0, 3.7, 1.2, 233.6])
+check('bad values (null, text, negative, NaN, true) are null', rows[0] == [0, 20, None, None, None, None, None, 250.0])
+check('GFS points never carry air quality', all(idx_of(r[0], r[1]) not in wa['gfsPoints'] for r in rows))
+rows_none = []
+run(good, aq_out=rows_none)
+check('points without aq (cached before the Worker carried it) give no rows', rows_none == [])
+check('build without aq_out still works as before', run(with_aq)['missingPoints'] == [])
+f = s.world_aqi(rows, START + 600)
+check('world-aqi file matches the contract (schema, ISO UTC times, valid 6 h)',
+      f['schema'] == 'olweather.earthlens.world-aqi.v1' and f['generatedAt'] == time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(START + 600))
+      and f['validUntil'] == time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(START + 600 + 6 * 3600)) and f['points'] == rows and set(f) == {'schema', 'generatedAt', 'validUntil', 'points'})
+big = s.world_aqi([[-85 + 5 * (k % 35), -180 + 5 * (k % 72), 123.4, 234.5, 345.6, 45.6, 12.3, 1234.5] for k in range(838)], START)
+size = len(json.dumps(big, separators=(',', ':')))
+print('     world-aqi.json for 838 points, all values 3-4 digits: %d bytes' % size)
+check('838 points stay well under the 200 KB check', size < 200 * 1024)
 print(passed, 'tests passed')

@@ -33,6 +33,10 @@ MIN_LAND_ONLY_SHARE = 0.20   # GFS down: a land-only file (about a quarter of th
 # 1 = land in GFS's land mask at the lattice point, rows from -85 to 85, columns from -180 to 175 (GFS 1 degree, 2026-12-08).
 LAND_MASK = '111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111000000000111111111111111100000001111111111111111111111111111111111111000000000000000000000000111000000000000101110111111111111111111111111111000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000010000000000000000000000011000000000000000000000000000000000000000000000000000000000000000000000011100000000000000000000000000000000000000011100000000000000000000000000011110000000000000011100000000000000000111111100000000000000000000000000011111000000000000111100100000000000001111111100000000000000000000000000011111100000000000111100100000000000000111111000000000000000000000000000111111110000000000111111010000000000000001101000000000000000000000000000111111110000000000111110000000000000000100000000000000000000000000000001111111110000000000111110000000000000100100011000000000000000000000000001111111000000000001111111000000000001011100000000000000000000000000000000111110000000000001111111100000000000001000000000000000000000000000000010111000000000011111111111110000000000000000000000000000000000000000000110000000000000111111111111110000110001100000000000000000000000000000110100100000000000111111111110111000111011100000000000000000000000000000110000000000000000011111111101110001111111111000000000000000000000000011111110000000000000001111111111101111111111111100000000000000000000000111111111000000000000001111001001111111111111111000110000000000000000000111111111100000000000001100010111101111111111111010000000000000000000000111111110111000000000000111111011101011111111111111100000000000000000000111111111110000000000000011111111111111111111111111110000000000000000011111011110111100000000000000001111111111111111111111100001000000011101111111101000111000000000000001100111111111111111111111111100100010111111111111111110110001100001100000110100111111111111111101111111111000011110010011101000110001111110000000001000000101111111111111111110000000000000000011011110000011111110000000000000000100000111110000010100000000000000000000011111100111111110000000011000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
 MAX_BYTES = 256 * 1024
+AQI_SCHEMA = 'olweather.earthlens.world-aqi.v1'
+# The Worker's `aq` keys (current hour, ug/m3), in the order of the world-aqi.json point rows after lat, lon: pm2_5, pm10, o3, no2, so2, co.
+AQ_KEYS = ('pm25', 'pm10', 'o3', 'no2', 'so2', 'co')
+AQI_VALID_SECONDS = 6 * 3600   # one job cycle (the job runs every 6 h)
 
 
 def default_fetch(lat, lon, hours):
@@ -64,6 +68,25 @@ def valid_point(body, hours):
     return any(v is not None for v in f['t'])
 
 
+def aq_row(lat, lon, aq):
+    """[lat, lon, pm2_5, pm10, o3, no2, so2, co] from a point's `aq`, or None when it has no usable value (never a request).
+    Values are kept only if they are finite numbers >= 0, rounded to 1 decimal; anything else is null."""
+    if not isinstance(aq, dict):
+        return None
+    vals = []
+    for k in AQ_KEYS:
+        v = aq.get(k)
+        ok = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+        vals.append(round(float(v), 1) if ok else None)
+    return [lat, lon] + vals if any(v is not None for v in vals) else None
+
+
+def world_aqi(rows, now):
+    """The world-aqi.json file (schema olweather.earthlens.world-aqi.v1) for rows from aq_row."""
+    iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+    return {'schema': AQI_SCHEMA, 'generatedAt': iso(now), 'validUntil': iso(now + AQI_VALID_SECONDS), 'points': rows}
+
+
 class Limiter:
     def __init__(self, per_second):
         self.gap = 1.0 / per_second
@@ -80,8 +103,9 @@ class Limiter:
 
 
 def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retries=3, sleep=time.sleep, now=time.time, second_passes=1, second_pass_pause=20, probe=50,
-          gfs_load=None, log=print, budget=WEATHERAPI_BUDGET_SECONDS, clock=time.monotonic):
-    """Returns the world file as a dict, or raises SystemExit with a reason when too few points came back."""
+          gfs_load=None, log=print, budget=WEATHERAPI_BUDGET_SECONDS, clock=time.monotonic, aq_out=None):
+    """Returns the world file as a dict, or raises SystemExit with a reason when too few points came back.
+    If aq_out is a list, the air-quality rows of the WeatherAPI points (already fetched, no extra request) are appended to it."""
     limiter = Limiter(rate)
     results, lock, done = {}, threading.Lock(), [0]
     total = len(LATS) * len(LONS)
@@ -163,6 +187,12 @@ def build(hours, fetch=default_fetch, rate=4.0, workers=4, progress=None, retrie
 
     calls = sum(1 for b in results.values() if b is not None)
     log('WeatherAPI answered %d of %d land points; the rest from GFS.' % (calls, len(land)))
+    if aq_out is not None:
+        # only WeatherAPI answers carry `aq` (GFS points are filled below); row-major order like the world file
+        for (i, j), b in sorted(results.items()):
+            row = aq_row(LATS[i], LONS[j], b.get('aq') if isinstance(b, dict) else None)
+            if row is not None:
+                aq_out.append(row)
     gfs_points = []
     if grids is not None:
         for i in range(len(LATS)):
@@ -222,7 +252,8 @@ def main():
     if not a.run:
         print('Dry run only. Add --run to call the Worker.')
         return
-    world = build(a.hours, rate=a.rate, progress=lambda d, t: print('  %d / %d' % (d, t), flush=True))
+    aq_rows = []
+    world = build(a.hours, rate=a.rate, progress=lambda d, t: print('  %d / %d' % (d, t), flush=True), aq_out=aq_rows)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix('.tmp')
@@ -230,6 +261,18 @@ def main():
     tmp.replace(out)
     print('Wrote %s (%.2f MB): %d hours from %s, %d of %d points without data.' % (
         out, out.stat().st_size / 1048576, world['hours'], time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(world['startEpoch'])), len(world['missingPoints']), n))
+    # Air quality is a separate small file next to the world file. It never fails the run: the world file is already written.
+    try:
+        if aq_rows:
+            aq_out = out.with_name('world-aqi.json')
+            aq_tmp = aq_out.with_suffix('.tmp')
+            aq_tmp.write_text(json.dumps(world_aqi(aq_rows, time.time()), separators=(',', ':')), encoding='utf-8')
+            aq_tmp.replace(aq_out)
+            print('Wrote %s (%.1f KB): air quality for %d points.' % (aq_out, aq_out.stat().st_size / 1024, len(aq_rows)))
+        else:
+            print('No point carried air quality (the Worker may still serve points cached before it did): world-aqi.json not written.')
+    except Exception as e:
+        print('world-aqi.json not written: %s: %s' % (type(e).__name__, e))
 
 
 if __name__ == '__main__':
