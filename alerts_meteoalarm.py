@@ -14,7 +14,8 @@ Countries with their own national feed in this job (DE DWD, IE Met Eireann, SE S
 Nothing is guessed: a failed or incomplete index, or an index whose CAP files could not be read at all, raises (the source is unavailable,
 never "no warnings").
 """
-import gzip, html, os, re, time, urllib.error, urllib.parse
+import gzip, html, json, os, pathlib, re, time, urllib.error, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import alerts_cap_feeds as capf
@@ -175,6 +176,7 @@ def parse_cap(text):
             'description': _raw(block, 'description'), 'instruction': _raw(block, 'instruction'), 'sender': capf._text(block, 'senderName'),
             'level': (p.get('awareness_level') or '').split(';')[0].strip(), 'type': (p.get('awareness_type') or '').split(';')[0].strip(),
             'area': ', '.join(dict.fromkeys(areas)), 'where': '|'.join(where),
+            'geocodes': re.findall(r'<(?:cap:)?geocode>\s*<(?:cap:)?valueName>([^<]*)</(?:cap:)?valueName>\s*<(?:cap:)?value>([^<]*)</(?:cap:)?value>', block),
         })
     return {'identifier': capf._text(head, 'identifier'), 'sent': capf._iso(capf._utc(capf._text(head, 'sent'))), 'msgType': capf._text(head, 'msgType'),
             'references': refs, 'infos': infos}
@@ -289,4 +291,106 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
     for alert_id, d, feats in docs:
         if id(d) in keep:
             out.extend(to_alerts(alert_id, d, feats, now, polys_of))
+    return out
+
+
+# ---- Atom feeds (public, no token, no daily quota) -------------------------------------------------------------------------------------
+# The REST API allows 100 requests a day (changelog v0.9, 2025-05-14), far too few for a 5-minute job. The public Atom feeds list each
+# country's current warnings with a link to the CAP file; the CAP file names its areas by code only (EMMA_ID, NUTS3, WARNCELL ...), so the
+# outlines come from meteoalarm-areas.json, built from MeteoAlarm's own geocode files (tools/meteoalarm-areas-build.py, CC BY 4.0).
+ATOM = 'https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-'
+FEED_HOSTS = {'feeds.meteoalarm.org'}
+FEED_ACCEPT = 'application/atom+xml, */*'   # the host answers 406 unless */* is allowed (live 2026-12-29); 'xml' keeps the reply as text
+CAP_ACCEPT = 'application/cap+xml, */*'
+COUNTRIES = {'andorra': 'AD', 'austria': 'AT', 'belgium': 'BE', 'bosnia-herzegovina': 'BA', 'bulgaria': 'BG', 'croatia': 'HR', 'cyprus': 'CY',
+             'czechia': 'CZ', 'denmark': 'DK', 'estonia': 'EE', 'finland': 'FI', 'france': 'FR', 'greece': 'GR', 'hungary': 'HU', 'iceland': 'IS',
+             'israel': 'IL', 'italy': 'IT', 'latvia': 'LV', 'lithuania': 'LT', 'luxembourg': 'LU', 'malta': 'MT', 'moldova': 'MD',
+             'montenegro': 'ME', 'netherlands': 'NL', 'poland': 'PL', 'portugal': 'PT', 'republic-of-north-macedonia': 'MK', 'romania': 'RO',
+             'serbia': 'RS', 'slovakia': 'SK', 'slovenia': 'SI', 'spain': 'ES', 'switzerland': 'CH', 'ukraine': 'UA', 'united-kingdom': 'GB'}
+# Not read: germany, ireland, norway, sweden (SKIP_COUNTRIES: their own feeds in this job). Feed list read from https://feeds.meteoalarm.org/ 2026-12-29.
+WORKERS = 8               # parallel requests to feeds.meteoalarm.org (public host); unsourced, owner decision
+FEED_STALE_MINUTES = 30   # a country feed that fails uses its last good list this long (the job's half-hour carry-forward rule), then the source fails
+AREAS_FILE = pathlib.Path(__file__).resolve().parent / 'meteoalarm-areas.json'
+_AREAS = {}
+
+
+def areas():
+    if not _AREAS:
+        _AREAS.update(json.loads(AREAS_FILE.read_text(encoding='utf-8')))
+    return _AREAS
+
+
+def area_polys(geocodes):
+    """CAP (valueName, value) pairs -> outlines from the bundled file. An unknown code draws nothing (the alert keeps its text)."""
+    a, out = areas(), []
+    for name, value in geocodes:
+        code = value if name == 'EMMA_ID' else a['aliases'].get('%s:%s' % (name, value))
+        out += (a['areas'].get(code) or {}).get('polys') or []
+    return out
+
+
+def atom_alerts(fetch, cache, now=None):
+    """MeteoAlarm warnings from the public Atom feeds. Raises when a country feed fails and has no recent good list (never "no warnings").
+    Feeds and new CAP files are fetched WORKERS at a time (live 2026-12-29: 1-9 s per feed, about 2 s per CAP file; one after another the
+    first run took over 5 minutes). New CAP files stop at the time budget or MAX_NEW_DOCS; the rest follow next run (each file is cached)."""
+    now = now or datetime.now(timezone.utc)
+    deadline, failed, docs = time.monotonic() + TIME_BUDGET, [], []
+    stats = {'feeds': 0, 'caps': 0, 'new': 0, 'cap_fail': 0, 'stale': 0, 'deferred': 0}
+
+    def read_feed(slug):
+        try:
+            feed = fetch(ATOM + slug, INDEX_TIMEOUT, FEED_ACCEPT)
+            return slug, [u for u in re.findall(r'<link[^>]*type="application/cap\+xml"[^>]*href="([^"]+)"', str(feed)) if _host(u) in FEED_HOSTS], None
+        except Exception as error:
+            return slug, None, error
+
+    def read_cap(url):
+        if time.monotonic() > deadline:
+            return url, None, 'deferred'
+        try:
+            return url, parse_cap(fetch(url, DETAIL_TIMEOUT, CAP_ACCEPT)), None
+        except Exception as error:
+            return url, None, error
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        lists = {}
+        for slug, links, error in pool.map(read_feed, COUNTRIES):
+            key = 'maf:feed:' + slug
+            if error is None:
+                cache.docs[key] = {'t': time.time(), 'at': capf._iso(now), 'links': links}
+                stats['feeds'] += 1
+            else:
+                saved = cache.docs.get(key)
+                at = saved and capf._utc(saved.get('at'))
+                if not (at and at <= now < at + timedelta(minutes=FEED_STALE_MINUTES)):
+                    failed.append('%s (%s)' % (slug, str(error)[:80]))
+                    continue
+                links, stats['stale'] = saved['links'], stats['stale'] + 1
+            lists[slug] = links
+        need = list(dict.fromkeys(u for links in lists.values() for u in links if 'maf:cap:' + u not in cache.docs))[:MAX_NEW_DOCS]
+        for url, doc, error in pool.map(read_cap, need):
+            if error == 'deferred':
+                stats['deferred'] += 1
+            elif error is not None:
+                stats['cap_fail'] += 1
+            else:
+                cache.docs['maf:cap:' + url] = {'t': time.time(), 'doc': doc}
+                stats['new'] += 1
+    for slug, links in lists.items():
+        for url in links:
+            entry = cache.docs.get('maf:cap:' + url)
+            if entry and entry.get('doc'):
+                stats['caps'] += 1
+                d = entry['doc']
+                docs.append((COUNTRIES[slug], dict(d, expires=max((i['expires'] or '' for i in d['infos']), default=None) or None)))
+    print('MeteoAlarm Atom: %d/%d feeds read, %d stale, %d CAP files (%d new, %d failed, %d deferred), failed feeds: %s'
+          % (stats['feeds'], len(COUNTRIES), stats['stale'], stats['caps'], stats['new'], stats['cap_fail'], stats['deferred'], ', '.join(failed) or 'none'))
+    if failed:
+        raise RuntimeError('MeteoAlarm feeds failed: ' + '; '.join(failed)[:300])
+    keep = {id(d) for d in capf.current_docs([d for _, d in docs], now)}   # cancellations, replaced and repeated files
+    out = []
+    for country, d in docs:
+        if id(d) in keep:
+            feats = [{'properties': {'indexInfo': i, 'countryCode': country, 'geocodes': info.get('geocodes') or []}} for i, info in enumerate(d['infos'])]
+            out.extend(to_alerts(d['identifier'], d, feats, now, lambda f: area_polys(f['properties']['geocodes'])))
     return out

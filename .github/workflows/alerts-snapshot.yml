@@ -49,11 +49,10 @@ jobs:
           restore-keys: alerts-cache-
       - name: Run the tests (nothing is written if they fail)
         run: python alerts-national-tests.py
-      - name: Build both files (NOAA, MET Norway, SACHET, Canada, Sweden, Hong Kong, Germany, Ireland)
+      - name: Build both files (NOAA, MET Norway, SACHET, Canada, Sweden, Hong Kong, Germany, Ireland, MeteoAlarm)
         env:
           ALERTS_USER_AGENT: OLWeather-alerts/1.0 (+https://olweather.com/contact)
-          METEOALARM_ENABLED: ${{ inputs.meteoalarm_test && '1' || '' }}
-          METEOALARM_TOKEN: ${{ inputs.meteoalarm_test && secrets.METEOALARM_TOKEN || '' }}
+          METEOALARM_ENABLED: '1'   # public Atom feeds, no token (owner approved 2026-12-29). Rollback: set to ''
         run: python alerts-snapshot-build.py --out alerts-compact.json --out-full alerts-full.json --out-de alerts-de.json --out-br alerts-br.json
       - name: Write to Cloudflare KV (only what changed)
         if: ${{ !inputs.meteoalarm_test }}

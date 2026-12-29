@@ -768,7 +768,7 @@ class KvWrite(unittest.TestCase):
 
 # ---------------------------------------------------------------- Brazil (INMET), Mexico (SMN), South Africa (SAWS): real files saved 2026-12-17
 import alerts_cap_feeds as capf   # noqa: E402
-from datetime import datetime as _dt, timezone as _tz   # noqa: E402
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz   # noqa: E402
 CAP_NOW = _dt(2026, 12, 17, 9, 0, tzinfo=_tz.utc)
 
 
@@ -1107,23 +1107,100 @@ class MeteoAlarm(unittest.TestCase):
         self.assertEqual((item['credit'], item['licence'], item['issued']), (ma.CREDIT, ma.LICENCE, '2026-12-29T06:00:00Z'))
 
     def test_flag_off_by_default_no_request_and_no_source_entry(self):
-        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict('os.environ', {'METEOALARM_TOKEN': MA_TOKEN}), \
-                unittest.mock.patch.object(ma, 'meteoalarm_alerts') as reader:
+        # The Atom reader needs no token; the switch METEOALARM_ENABLED alone decides.
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(ma, 'atom_alerts') as reader:
             os_env = __import__('os').environ
             os_env.pop('METEOALARM_ENABLED', None)
             _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
             reader.assert_not_called()
             self.assertNotIn('MeteoAlarm', sources)
             os_env['METEOALARM_ENABLED'] = '1'
-            reader.return_value = None   # enabled, no token: still no entry
-            _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
-            self.assertNotIn('MeteoAlarm', sources)
-            reader.return_value = [{'shape': 'official', 'source': 'MeteoAlarm'}]
-            alerts, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
-            self.assertEqual(sources['MeteoAlarm'], {'ok': True, 'count': 1, 'ownShape': 1})
-            reader.side_effect = RuntimeError('down')
-            _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
-            self.assertFalse(sources['MeteoAlarm']['ok'])
+            try:
+                reader.return_value = [{'shape': 'official', 'source': 'MeteoAlarm'}]
+                alerts, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+                self.assertEqual(sources['MeteoAlarm'], {'ok': True, 'count': 1, 'ownShape': 1})
+                reader.return_value = []   # a real all-clear is ok with count 0
+                _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+                self.assertEqual(sources['MeteoAlarm']['count'], 0)
+                reader.side_effect = RuntimeError('down')
+                _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+                self.assertFalse(sources['MeteoAlarm']['ok'])
+            finally:
+                os_env.pop('METEOALARM_ENABLED', None)
+
+MA_ATOM_FR = (FIX / 'meteoalarm_atom_france.xml').read_text(encoding='utf-8')   # REAL France feed, 2026-12-29 (CC BY 4.0, MeteoAlarm)
+MA_CAP_FR = (FIX / 'meteoalarm_cap_france.xml').read_text(encoding='utf-8')     # REAL CAP file from that feed (NUTS3 FR302, Pas-de-Calais)
+MA_ATOM_EMPTY = '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>empty</title></feed>'
+
+
+class AtomFetch:
+    """France answers its real feed; every CAP link answers the one real CAP file; other countries are empty. Records every URL."""
+    def __init__(self, fail=()):
+        self.calls, self.fail = [], fail
+
+    def __call__(self, url, timeout=40, accept='', auth=None):
+        self.calls.append((url, auth))
+        if '*/*' not in accept:   # live 2026-12-29: feeds.meteoalarm.org answers 406 unless the Accept header allows */*
+            raise urllib.error.HTTPError(url, 406, 'Not Acceptable', {}, None)
+        if any(f in url for f in self.fail):
+            raise urllib.error.URLError('down')
+        if url.startswith(ma.ATOM):
+            return MA_ATOM_FR if url.endswith('-france') else MA_ATOM_EMPTY
+        if url.startswith('https://feeds.meteoalarm.org/api/v1/warnings/'):
+            return MA_CAP_FR
+        raise urllib.error.HTTPError(url, 404, 'not found', {}, None)
+
+
+class MeteoAlarmAtom(unittest.TestCase):
+    NOW = _dt(2026, 12, 29, 18, 0, tzinfo=_tz.utc)
+
+    def run_atom(self, fetch, cache=None, now=None):
+        cache = cache or capf.CapDocCache(tempfile.mkdtemp())
+        return ma.atom_alerts(fetch, cache, now or self.NOW), cache
+
+    def test_real_france_warning_gets_its_area_outline_from_the_bundled_file(self):
+        alerts, _ = self.run_atom(AtomFetch())
+        self.assertTrue(alerts)
+        a = alerts[0]
+        self.assertEqual(a['shape'], 'official')
+        self.assertTrue(a['polygons'])
+        self.assertEqual(a['country'], 'FR')
+        self.assertEqual(a['licence'], ma.LICENCE)
+        lon, lat = a['polygons'][0][0][0]
+        self.assertTrue(1.5 < lon < 3.0 and 50.0 < lat < 51.2, (lon, lat))   # Pas-de-Calais
+
+    def test_no_token_and_countries_with_their_own_feed_are_never_read(self):
+        fetch = AtomFetch()
+        self.run_atom(fetch)
+        self.assertTrue(all(auth is None for _, auth in fetch.calls))
+        for slug in ('germany', 'ireland', 'norway', 'sweden'):
+            self.assertFalse(any(u.endswith('-' + slug) for u, _ in fetch.calls), slug)
+
+    def test_cap_files_are_read_once_then_cached(self):
+        first = AtomFetch()
+        _, cache = self.run_atom(first)
+        again = AtomFetch()
+        self.run_atom(again, cache)
+        self.assertFalse([u for u, _ in again.calls if '/api/v1/warnings/' in u])
+
+    def test_a_failed_country_feed_uses_its_last_good_list_briefly_then_fails(self):
+        _, cache = self.run_atom(AtomFetch())
+        kept, _ = self.run_atom(AtomFetch(fail=('-france',)), cache, self.NOW + _td(minutes=10))
+        self.assertTrue(kept)
+        with self.assertRaises(RuntimeError):
+            self.run_atom(AtomFetch(fail=('-france',)), cache, self.NOW + _td(minutes=ma.FEED_STALE_MINUTES + 1))
+        with self.assertRaises(RuntimeError):
+            self.run_atom(AtomFetch(fail=('-france',)))   # nothing saved: a missing country is never "no warnings"
+
+    def test_expired_warning_is_dropped(self):
+        alerts, _ = self.run_atom(AtomFetch(), now=_dt(2026, 12, 31, 1, 0, tzinfo=_tz.utc))
+        self.assertEqual(alerts, [])
+
+    def test_bundled_areas_file_is_complete_and_licensed(self):
+        areas = ma.areas()
+        self.assertGreater(len(areas['areas']), 1900)
+        self.assertEqual(areas['aliases']['NUTS3:FR302'], 'FR069')
+        self.assertIn('CC BY 4.0', areas['licence'])
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)
