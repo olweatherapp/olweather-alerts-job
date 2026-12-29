@@ -925,7 +925,7 @@ class MeteoAlarmFetch:
             raise urllib.error.URLError('down')
         if url.startswith(ma.API):
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-            assert q['datetime'] and q['active'].endswith('/'), q
+            assert q['datetime'] and '/' in q['active'] and not q['active'].endswith('/'), q   # the live API refuses an open end
             if not q['awareness_level'].startswith('4;'):
                 return MA['pages']['other']
             return self.red[int(q['page']) - 1]
@@ -1035,6 +1035,8 @@ class MeteoAlarm(unittest.TestCase):
             self.assertNotIn('%2F', query, url)
             self.assertIn('awareness_level=4%3B%20red%3B%20Extreme', url) if 'red' in url else None
             self.assertRegex(query, r'datetime=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/\d{4}')
+            # Live test run 2026-12-29: 'invalid active: invalid to date' for an open end ('now/'); the end must be explicit.
+            self.assertRegex(query, r'active=2026-\d\d-\d\dT\d\d:\d\d:\d\dZ/\d{4}-\d\d-\d\dT')
 
     def test_refused_request_error_carries_the_server_reason_without_the_token(self):
         # Live test run 2026-12-29: 'HTTP Error 400: Bad Request' only; the reply body says which parameter is wrong.
