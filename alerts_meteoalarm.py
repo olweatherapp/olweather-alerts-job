@@ -69,9 +69,14 @@ def _get(fetch, url, timeout, accept, secret=None):
             refused = isinstance(error, urllib.error.HTTPError) and 400 <= error.code < 500
             if attempt or refused:
                 message = str(error)
+                if isinstance(error, urllib.error.HTTPError):   # the reply body names the refused parameter; first 300 bytes only
+                    try:
+                        message += ' ' + error.read(300).decode('utf-8', 'replace')
+                    except Exception:
+                        pass
                 if secret:
                     message = message.replace(secret, '***')
-                raise RuntimeError(message[:200]) from None
+                raise RuntimeError(message[:400]) from None
             time.sleep(RETRY_PAUSE)
 
 
