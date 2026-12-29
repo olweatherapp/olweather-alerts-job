@@ -39,8 +39,6 @@ jobs:
       - name: Build both files (NOAA, MET Norway, SACHET, Canada, Sweden, Hong Kong, Germany, Ireland)
         env:
           ALERTS_USER_AGENT: OLWeather-alerts/1.0 (+https://olweather.com/contact)
-          METEOALARM_ENABLED: '1'
-          METEOALARM_TOKEN: ${{ secrets.METEOALARM_TOKEN }}
         run: python alerts-snapshot-build.py --out alerts-compact.json --out-full alerts-full.json --out-de alerts-de.json --out-br alerts-br.json
       - name: Write to Cloudflare KV (only what changed)
         env:
