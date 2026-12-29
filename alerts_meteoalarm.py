@@ -87,7 +87,10 @@ def index_features(fetch, secret, now, deadline):
                 raise ValueError('MeteoAlarm index larger than %d pages: incomplete' % MAX_INDEX_PAGES)
             if time.monotonic() > deadline:
                 raise TimeoutError('MeteoAlarm index not read within the time budget')
-            query = urllib.parse.urlencode({'datetime': sent, 'active': capf._iso(now) + '/', 'awareness_level': level, 'page': page})
+            # Spaces as %20 (not '+') and the interval '/' and ':' kept literal, as in the API's own examples: the first live run with
+            # urlencode's defaults ('4;+red;+Extreme', '%2F') got HTTP 400 (2026-12-29).
+            query = urllib.parse.urlencode({'datetime': sent, 'active': capf._iso(now) + '/', 'awareness_level': level, 'page': page},
+                                           safe=':/', quote_via=urllib.parse.quote)
             answer = _get(fetch, API + '?' + query, INDEX_TIMEOUT, 'application/geo+json, application/json', secret)
             if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
                 raise ValueError('MeteoAlarm answer malformed')
