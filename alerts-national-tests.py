@@ -1036,6 +1036,15 @@ class MeteoAlarm(unittest.TestCase):
             self.assertIn('awareness_level=4%3B%20red%3B%20Extreme', url) if 'red' in url else None
             self.assertRegex(query, r'datetime=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/\d{4}')
 
+    def test_refused_request_error_carries_the_server_reason_without_the_token(self):
+        # Live test run 2026-12-29: 'HTTP Error 400: Bad Request' only; the reply body says which parameter is wrong.
+        def refused(url, timeout=40, accept='', auth=None):
+            raise urllib.error.HTTPError(url, 400, 'Bad Request', {}, io.BytesIO(('{"detail": "active: bad interval; got ' + auth + '"}').encode()))
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_reader(refused)
+        self.assertIn('active: bad interval', str(caught.exception))
+        self.assertNotIn(MA_TOKEN, str(caught.exception))
+
     def test_token_only_to_the_api_host_and_never_in_an_error(self):
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)

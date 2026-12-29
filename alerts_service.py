@@ -644,7 +644,7 @@ class AlertsService:
                     alerts += items
                     sources[meteoalarm.SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
             except Exception as error:
-                sources[meteoalarm.SOURCE] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+                sources[meteoalarm.SOURCE] = {'ok': False, 'error': str(error)[:400], 'count': 0}   # 400: keeps the server's reason (never published in the compact file)
         self.cap_docs.save()
         if PUBLISH_TEXT_PINS:
             try:
