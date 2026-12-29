@@ -14,7 +14,7 @@ Countries with their own national feed in this job (DE DWD, IE Met Eireann, SE S
 Nothing is guessed: a failed or incomplete index, or an index whose CAP files could not be read at all, raises (the source is unavailable,
 never "no warnings").
 """
-import html, os, re, time, urllib.error, urllib.parse
+import gzip, html, os, re, time, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import alerts_cap_feeds as capf
@@ -71,7 +71,10 @@ def _get(fetch, url, timeout, accept, secret=None):
                 message = str(error)
                 if isinstance(error, urllib.error.HTTPError):   # the reply body names the refused parameter; first 300 bytes only
                     try:
-                        message += ' ' + error.read(300).decode('utf-8', 'replace')
+                        body = error.read(4096)
+                        if body[:2] == b'\x1f\x8b':   # the server gzips error replies too
+                            body = gzip.decompress(body)
+                        message += ' ' + body[:300].decode('utf-8', 'replace')
                     except Exception:
                         pass
                 if secret:
