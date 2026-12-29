@@ -152,6 +152,8 @@ def main():
         state = service.snapshot()
     de_inputs = service.de_inputs if args.out_de and not (args.from_url or args.from_file) else None
     srcs = state.get('sources') or {}
+    for name, src in srcs.items():   # one line per source in the job log; errors never carry a token (each reader blanks its own)
+        print(f"source {name}: {'ok' if src.get('ok') else 'FAILED'} count={src.get('count')}" + ('' if src.get('ok') else f" error={src.get('error') or 'none recorded'}"))
     if srcs and not any(v.get('ok') for v in srcs.values()):
         sys.exit('every official feed failed: not writing a snapshot (the old one stays until it is too old to show)')
     out = compact(state)
