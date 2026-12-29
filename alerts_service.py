@@ -15,6 +15,7 @@ from pathlib import Path
 
 import alerts_de_ie as de_ie
 import alerts_cap_feeds as cap_feeds
+import alerts_meteoalarm as meteoalarm
 
 import os as _os
 # NOAA and MET Norway ask for an identifying User-Agent with a way to reach the operator; override in the job with ALERTS_USER_AGENT.
@@ -449,13 +450,13 @@ def normalize_text_pins(feed):
     return out
 
 
-def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
+def _get_json(url, timeout=40, accept='application/geo+json, application/json', auth=None):
     # A hard wall-clock limit: socket timeouts apply per step (connect, TLS, each read), and SMN Mexico was seen hanging for minutes.
     # The download runs in a daemon thread that is abandoned at the limit, so it can neither hold up this run nor its exit.
     box = {}
     def run():
         try:
-            box['ok'] = _get_json_inner(url, timeout, accept)
+            box['ok'] = _get_json_inner(url, timeout, accept, auth)
         except BaseException as error:
             box['error'] = error
     worker = threading.Thread(target=run, daemon=True)
@@ -468,10 +469,12 @@ def _get_json(url, timeout=40, accept='application/geo+json, application/json'):
     return box['ok']
 
 
-def _get_json_inner(url, timeout, accept):
+def _get_json_inner(url, timeout, accept, auth=None):
     # gzip: SMN Mexico's index takes 212 s plain and 1.4 s compressed. `timeout` limits each socket read only, so a server that
     # trickles bytes is also cut at a total deadline of the same length.
     req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': accept, 'Accept-Encoding': 'gzip'})
+    if auth:
+        req.add_unredirected_header('Authorization', auth)   # unredirected: urllib would otherwise forward it to wherever a redirect points
     limit = 12 * 1024 * 1024
     deadline = time.monotonic() + timeout
     with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -632,6 +635,16 @@ class AlertsService:
                 sources[feed['source']] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
             except Exception as error:
                 sources[feed['source']] = {'ok': False, 'error': str(error)[:120], 'count': 0}
+        # Europe (MeteoAlarm, EUMETNET members): OFF unless METEOALARM_ENABLED=1. Off, or no token: no request and no 'sources' entry at all.
+        # Germany, Ireland, Sweden and Norway are skipped inside the reader (their own feeds below and above stay as they are).
+        if meteoalarm.enabled():
+            try:
+                items = meteoalarm.meteoalarm_alerts(self.fetch, self.cap_docs, polygons_of)
+                if items is not None:
+                    alerts += items
+                    sources[meteoalarm.SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+            except Exception as error:
+                sources[meteoalarm.SOURCE] = {'ok': False, 'error': str(error)[:120], 'count': 0}
         self.cap_docs.save()
         if PUBLISH_TEXT_PINS:
             try:
