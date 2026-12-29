@@ -21,6 +21,10 @@ HEARTBEAT_SECONDS = 20 * 60
 KEY_HEARTBEATS = {'alerts-de': 10 * 60, 'alerts-br': 20 * 60}
 VOLATILE = {'generatedAt', 'fetchedAt'}
 EDIT_GAP_SECONDS = 15 * 60
+# New warnings from these sources wait for the edit gap like edits do. MeteoAlarm brings map outlines for Europe; WeatherAPI already gives
+# the fast text there (owner 2026-12-29: 15 minutes later is fine). Keeps a busy European day under the free plan's 1,000 KV writes a day:
+# at most one extra write per 15 minutes per file (96 a day) instead of one per 5-minute run (288).
+BATCHED_SOURCES = {'MeteoAlarm'}
 
 
 def _strip(value):
@@ -57,7 +61,8 @@ def should_write(text, last, now, heartbeat=HEARTBEAT_SECONDS, edit_gap=EDIT_GAP
     if not last or 'hash' not in last:
         return True, 'first write'
     if content_hash(text) != last['hash']:
-        if 'keys' not in last or warning_keys(text) - set(last['keys']):
+        fresh = None if 'keys' not in last else {k for k in warning_keys(text) - set(last['keys']) if k.split('|')[0] not in BATCHED_SOURCES}
+        if fresh is None or fresh:
             return True, 'new warning'
         if now - float(last.get('at', 0)) >= edit_gap:
             return True, 'changed'

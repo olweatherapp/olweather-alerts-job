@@ -663,6 +663,16 @@ class KvWrite(unittest.TestCase):
     def last_of(self, text, at=1000):
         return {'hash': kvw.content_hash(text), 'at': at, 'keys': sorted(kvw.warning_keys(text))}
 
+    def test_new_meteoalarm_warnings_wait_for_the_edit_gap(self):
+        # Owner 2026-12-29: MeteoAlarm is for map outlines, WeatherAPI already gives the fast text; new Europe warnings may wait 15 min
+        # so a busy European day cannot push KV past the free plan's 1,000 writes a day (job already ~770).
+        old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
+        new = json.loads(old)
+        new['alerts'].append({'id': 'm', 'src': 'MeteoAlarm', 'event': 'Wind', 'area': 'Lazio', 'sev': 2, 'ends': 'x'})
+        new = json.dumps(new)
+        self.assertEqual(kvw.should_write(new, self.last_of(old), 1000 + 60), (False, 'changed, waits for the edit gap'))
+        self.assertEqual(kvw.should_write(new, self.last_of(old), 1000 + 15 * 60), (True, 'changed'))
+
     def test_a_new_warning_is_written_at_once(self):
         old = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'))
         new = self.warn(('a', 'Flood Watch', 'King, WA', 2, 'x'), ('b', 'Tornado Warning', 'Dallas, TX', 4, 'y'))
