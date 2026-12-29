@@ -635,14 +635,14 @@ class AlertsService:
                 sources[feed['source']] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
             except Exception as error:
                 sources[feed['source']] = {'ok': False, 'error': str(error)[:120], 'count': 0}
-        # Europe (MeteoAlarm, EUMETNET members): OFF unless METEOALARM_ENABLED=1. Off, or no token: no request and no 'sources' entry at all.
+        # Europe (MeteoAlarm, EUMETNET members): OFF unless METEOALARM_ENABLED=1. Off: no request and no 'sources' entry at all (Atom feeds need no token).
         # Germany, Ireland, Sweden and Norway are skipped inside the reader (their own feeds below and above stay as they are).
         if meteoalarm.enabled():
             try:
-                items = meteoalarm.meteoalarm_alerts(self.fetch, self.cap_docs, polygons_of)
-                if items is not None:
-                    alerts += items
-                    sources[meteoalarm.SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
+                # Public Atom feeds + bundled outlines: the REST API allows only 100 requests a day (changelog v0.9), too few for this job.
+                items = meteoalarm.atom_alerts(self.fetch, self.cap_docs)
+                alerts += items
+                sources[meteoalarm.SOURCE] = {'ok': True, 'count': len(items), 'ownShape': sum(1 for a in items if a['shape'] == 'official')}
             except Exception as error:
                 sources[meteoalarm.SOURCE] = {'ok': False, 'error': str(error)[:400], 'count': 0}   # 400: keeps the server's reason (never published in the compact file)
         self.cap_docs.save()
