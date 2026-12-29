@@ -1045,6 +1045,15 @@ class MeteoAlarm(unittest.TestCase):
         self.assertIn('active: bad interval', str(caught.exception))
         self.assertNotIn(MA_TOKEN, str(caught.exception))
 
+    def test_refused_request_reason_is_unzipped_when_the_server_gzips_it(self):
+        # Live test run 2026-12-29: the 400 body came back gzip-compressed and the log showed raw bytes.
+        import gzip
+        def refused(url, timeout=40, accept='', auth=None):
+            raise urllib.error.HTTPError(url, 400, 'Bad Request', {'Content-Encoding': 'gzip'}, io.BytesIO(gzip.compress(b'{"errors": [{"detail": "Invalid active"}]}')))
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_reader(refused)
+        self.assertIn('Invalid active', str(caught.exception))
+
     def test_token_only_to_the_api_host_and_never_in_an_error(self):
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)
