@@ -1023,6 +1023,19 @@ class MeteoAlarm(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_reader(MeteoAlarmFetch(red=[big] * (ma.MAX_INDEX_PAGES + 5)))
 
+    def test_index_query_encodes_spaces_as_percent20_and_keeps_interval_slashes(self):
+        # First live test run 2026-12-29: MeteoAlarm answered HTTP 400. urlencode wrote '4;+red;+Extreme' and '%2F' in the intervals.
+        fetch = MeteoAlarmFetch()
+        self.run_reader(fetch)
+        index = [u for u, _ in fetch.calls if u.startswith(ma.API)]
+        self.assertTrue(index)
+        for url in index:
+            query = url.split('?', 1)[1]
+            self.assertNotIn('+', query, url)
+            self.assertNotIn('%2F', query, url)
+            self.assertIn('awareness_level=4%3B%20red%3B%20Extreme', url) if 'red' in url else None
+            self.assertRegex(query, r'datetime=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/\d{4}')
+
     def test_token_only_to_the_api_host_and_never_in_an_error(self):
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)
