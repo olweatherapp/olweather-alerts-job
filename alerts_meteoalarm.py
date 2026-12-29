@@ -30,6 +30,7 @@ URL = 'https://meteoalarm.org/'
 DETAIL_HOSTS = {'storage.meteoalarm.org'}       # CAP files and outlines are fetched only from here, WITHOUT the token (unverified whether storage needs one)
 LEVELS = ('4; red; Extreme', '3; orange; Severe', '2; yellow; Moderate')   # values as listed in /edr/v1/collections/warnings; red first so capped detail fetches serve red first. Green (1) is not a warning and is not asked for
 SENT_DAYS = 14             # days: the required 'datetime' (sent) window. A warning sent earlier and still active would be missed; unsourced, owner decision
+ACTIVE_DAYS = 7            # days: end of the 'active' window. The API refuses an open end ('invalid active: invalid to date', live 2026-12-29); a warning starting later is picked up on a later run. Unsourced, owner decision
 MAX_INDEX_PAGES = 40       # pages per run over all levels (100 features each); more than this RAISES (a cut list must never look complete)
 MAX_NEW_DOCS = 150         # new CAP files per run; the rest follow in the next runs (each file is read once, then cached by cap-docs.json)
 MAX_NEW_GEOMETRIES = 150   # new exact outlines per run; same rule
@@ -97,7 +98,7 @@ def index_features(fetch, secret, now, deadline):
                 raise TimeoutError('MeteoAlarm index not read within the time budget')
             # Spaces as %20 (not '+') and the interval '/' and ':' kept literal, as in the API's own examples: the first live run with
             # urlencode's defaults ('4;+red;+Extreme', '%2F') got HTTP 400 (2026-12-29).
-            query = urllib.parse.urlencode({'datetime': sent, 'active': capf._iso(now) + '/', 'awareness_level': level, 'page': page},
+            query = urllib.parse.urlencode({'datetime': sent, 'active': capf._iso(now) + '/' + capf._iso(now + timedelta(days=ACTIVE_DAYS)), 'awareness_level': level, 'page': page},
                                            safe=':/', quote_via=urllib.parse.quote)
             answer = _get(fetch, API + '?' + query, INDEX_TIMEOUT, 'application/geo+json, application/json', secret)
             if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
