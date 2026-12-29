@@ -114,6 +114,8 @@ def index_features(fetch, secret, now, deadline, stats=None):
                 query = urllib.parse.urlencode({'datetime': sent, 'active': active, 'awareness_level': level, 'page': page},
                                                safe=':/', quote_via=urllib.parse.quote)
                 answer = _get(fetch, API + '?' + query, INDEX_TIMEOUT, 'application/geo+json, application/json', secret)
+                if answer is None:   # HTTP 204 No Content (live 2026-12-29): nothing in this window at this level
+                    break
                 if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
                     raise ValueError('MeteoAlarm answer malformed')
                 meta = answer.get('metadata') or {}

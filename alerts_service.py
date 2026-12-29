@@ -499,6 +499,8 @@ def _get_json_inner(url, timeout, accept, auth=None):
         headers.pop('content-encoding', None)
     if accept == de_ie.RAW_ACCEPT:
         return {'body': raw, 'headers': headers}   # the German and Irish feeds need the bytes and the file's own date headers
+    if status == 204 and not raw:
+        return None   # No Content: the server has nothing to list (MeteoAlarm answers this for an empty window)
     if 'xml' in accept:
         return raw.decode('utf-8', 'replace')
     try:

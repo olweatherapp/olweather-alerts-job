@@ -392,6 +392,16 @@ class FetchErrors(unittest.TestCase):
         self.assertIn('maintenance', str(caught.exception))
 
 
+    def test_204_no_content_is_none_not_an_error(self):
+        class Reply:
+            status, headers = 204, {}
+            def read1(self, n): return b''
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with unittest.mock.patch('urllib.request.urlopen', lambda req, timeout=0: Reply()):
+            self.assertIsNone(svc._get_json_inner('https://example.invalid/x', 5, 'application/json'))
+
+
 class MetEireann(unittest.TestCase):
     """Ireland (Met Eireann). Real answers of 2026-11-30 about 15:05 UTC and synthetic cases, labelled as such."""
 
@@ -1076,6 +1086,16 @@ class MeteoAlarm(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             self.run_reader(refused)
         self.assertIn('Invalid active', str(caught.exception))
+
+    def test_a_window_answered_204_no_content_counts_as_no_warnings(self):
+        # Live test run 2026-12-29: windows with nothing to list answer HTTP 204 with an empty body (fetch returns None).
+        inner = MeteoAlarmFetch()
+        def fetch(url, timeout=40, accept='', auth=None):
+            answer = inner(url, timeout, accept, auth)
+            return None if url.startswith(ma.API) and answer is MA['pages']['other'] else answer
+        alerts, _ = self.run_reader(fetch)
+        self.assertEqual(len(alerts), len(self.run_reader(MeteoAlarmFetch())[0]))
+        self.assertTrue(alerts)
 
     def test_sent_windows_are_under_24_hours_and_cover_sent_days_without_a_gap(self):
         wins = sorted(ma.sent_windows(MA_NOW))
