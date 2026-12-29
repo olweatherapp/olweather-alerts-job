@@ -945,7 +945,7 @@ class MeteoAlarm(unittest.TestCase):
     def test_mapping_level_type_language_times_and_attribution(self):
         out, _ = self.run_reader(MeteoAlarmFetch())
         by = {a['id']: a for a in out}
-        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr', 'meteoalarm:a-es:0', 'meteoalarm:a-es:2'})   # DE skipped (own feed), PL superseded, IT expired
+        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr', 'meteoalarm:a-es:1', 'meteoalarm:a-es:3'})   # DE skipped (own feed), PL superseded, IT expired; ids keep the English block's number (unchanged since English-first)
         at, fr = by['meteoalarm:a-at'], by['meteoalarm:a-fr']
         self.assertEqual((at['severity'], at['level'], at['kind'], at['event']), ('Extreme', 'red', 'thunder', 'Severe thunderstorm'))
         self.assertEqual((at['onset'], at['ends'], at['issued']), ('2026-12-29T06:00:00Z', '2026-12-30T06:00:00Z', '2026-12-29T06:00:00Z'))

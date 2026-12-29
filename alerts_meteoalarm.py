@@ -206,6 +206,8 @@ def to_alerts(alert_id, doc, features, now, polys_of):
         # The issuing country's own language first: the first non-English block, as published (Belgium, Switzerland, Finland and others publish
         # several national languages; the first one in the file is taken). Only English published: English. The app offers Translate on the phone.
         pick = next((i for i in members if not doc['infos'][i]['language'].lower().startswith('en')), members[0])
+        # The id keeps the English block's number, as before the switch to the country's language, so ids do not change and no push repeats.
+        id_index = next((i for i in members if doc['infos'][i]['language'].lower().startswith('en')), members[0])
         info = doc['infos'][pick]
         end = capf._utc(info['expires'])
         if end is None or end <= now:
@@ -216,7 +218,7 @@ def to_alerts(alert_id, doc, features, now, polys_of):
         text = '\n\n'.join(x for x in (info['headline'], info['description']) if x and x != info['event'])
         country = (features[0].get('properties') or {}).get('countryCode') if features else None
         out.append({
-            'id': 'meteoalarm:' + alert_id + ('' if len(groups) == 1 else ':%d' % pick), 'source': SOURCE,
+            'id': 'meteoalarm:' + alert_id + ('' if len(groups) == 1 else ':%d' % id_index), 'source': SOURCE,
             'issuer': ISSUER + (' · ' + sender if sender else ''), 'event': info['event'] or name or 'Warning', 'kind': kind,
             'severity': LEVEL_SEVERITY.get(level) or (info['severity'] if info['severity'] in capf.SEVERITY else 'Unknown'),
             'urgency': info['urgency'] or 'Unknown', 'certainty': info['certainty'] or 'Unknown', 'onset': info['onset'], 'ends': info['expires'],
