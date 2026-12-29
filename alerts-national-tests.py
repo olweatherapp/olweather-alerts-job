@@ -768,7 +768,7 @@ class KvWrite(unittest.TestCase):
 
 # ---------------------------------------------------------------- Brazil (INMET), Mexico (SMN), South Africa (SAWS): real files saved 2026-12-17
 import alerts_cap_feeds as capf   # noqa: E402
-from datetime import datetime as _dt, timezone as _tz   # noqa: E402
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz   # noqa: E402
 CAP_NOW = _dt(2026, 12, 17, 9, 0, tzinfo=_tz.utc)
 
 
@@ -926,7 +926,11 @@ class MeteoAlarmFetch:
         if url.startswith(ma.API):
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
             assert q['datetime'] and '/' in q['active'] and not q['active'].endswith('/'), q   # the live API refuses an open end
-            if not q['awareness_level'].startswith('4;'):
+            a, b = (_dt.fromisoformat(x.replace('Z', '+00:00')) for x in q['datetime'].split('/'))
+            if not (b - a).total_seconds() < 86400:   # live 2026-12-29: 'invalid sent_range: daterange must be less than 24 hours'
+                raise urllib.error.HTTPError(url, 400, 'Bad Request', {}, io.BytesIO(b'{"error":{"detail":"invalid sent_range"}}'))
+            newest = q['datetime'].split('/')[1] == q['active'].split('/')[0]   # the window that ends now holds the fixture's red pages
+            if not q['awareness_level'].startswith('4;') or not newest:
                 return MA['pages']['other']
             return self.red[int(q['page']) - 1]
         if url in self.caps:
@@ -1017,14 +1021,15 @@ class MeteoAlarm(unittest.TestCase):
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)
         index = [u for u, _ in fetch.calls if u.startswith(ma.API)]
-        self.assertEqual(len(index), 4)   # red pages 1-2, orange 1, yellow 1
+        windows = len(ma.sent_windows(MA_NOW))
+        self.assertEqual(len(index), 2 + 3 * windows - 1)   # newest red window 2 pages, every other window and level 1 page
         big = json.loads(json.dumps(MA['pages']['red'][0]))
         big['metadata']['total_pages'] = ma.MAX_INDEX_PAGES + 5
         with self.assertRaises(ValueError):
             self.run_reader(MeteoAlarmFetch(red=[big] * (ma.MAX_INDEX_PAGES + 5)))
 
     def test_index_query_encodes_spaces_as_percent20_and_keeps_interval_slashes(self):
-        # First live test run 2026-12-29: MeteoAlarm answered HTTP 400. urlencode wrote '4;+red;+Extreme' and '%2F' in the intervals.
+        # Match the API's own examples (%20 spaces, literal '/'). Not the cause of the 2026-12-29 HTTP 400s: those were the open 'active' end and a sent range of 24 h or more.
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)
         index = [u for u, _ in fetch.calls if u.startswith(ma.API)]
@@ -1055,6 +1060,15 @@ class MeteoAlarm(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             self.run_reader(refused)
         self.assertIn('Invalid active', str(caught.exception))
+
+    def test_sent_windows_are_under_24_hours_and_cover_sent_days_without_a_gap(self):
+        wins = sorted(ma.sent_windows(MA_NOW))
+        self.assertEqual(wins[0][0], MA_NOW - _td(days=ma.SENT_DAYS))
+        self.assertEqual(wins[-1][1], MA_NOW)
+        for (a, b), (c, _) in zip(wins, wins[1:]):
+            self.assertEqual(b, c)
+        for a, b in wins:
+            self.assertLess((b - a).total_seconds(), 86400)
 
     def test_token_only_to_the_api_host_and_never_in_an_error(self):
         fetch = MeteoAlarmFetch()

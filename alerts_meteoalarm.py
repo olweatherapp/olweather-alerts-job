@@ -2,7 +2,7 @@
 
 API (public docs read 2026-12-29: https://api.meteoalarm.org/edr/v1/docs/openapi.json, /edr/v1/collections/warnings, /edr/v1/authentication)
   GET /edr/v1/collections/warnings/locations/ALL   (protected: token sent ONLY as 'Authorization: Bearer <token>', never in a URL or a log)
-  query: datetime (sent interval, REQUIRED, both ends), active (open-ended interval), awareness_level ('4; red; Extreme'), page.
+  query: datetime (sent interval, REQUIRED, both ends, under 24 h live), active (interval; the live API needs both ends), awareness_level ('4; red; Extreme'), page.
   answer: GeoJSON FeatureCollection, metadata {page, page_size, total_count, total_pages}. One feature per CAP <info> x <area> x geometry.
   A feature carries ids, countryCode, geometryType ('exact' | 'bbox' | 'no_geometry'), indexInfo, referencedAlertIds, supersededByAlertId and
   links: rel 'xml' (CAP 1.2 file), rel 'json', rel 'geometry' (exact outline). Event, level, times and text live ONLY in the CAP file.
@@ -30,8 +30,9 @@ URL = 'https://meteoalarm.org/'
 DETAIL_HOSTS = {'storage.meteoalarm.org'}       # CAP files and outlines are fetched only from here, WITHOUT the token (unverified whether storage needs one)
 LEVELS = ('4; red; Extreme', '3; orange; Severe', '2; yellow; Moderate')   # values as listed in /edr/v1/collections/warnings; red first so capped detail fetches serve red first. Green (1) is not a warning and is not asked for
 SENT_DAYS = 14             # days: the required 'datetime' (sent) window. A warning sent earlier and still active would be missed; unsourced, owner decision
+SENT_WINDOW = timedelta(hours=23)   # one sent interval per request: the API refuses 24 hours or more ('invalid sent_range: daterange must be less than 24 hours', live 2026-12-29); 23 h leaves margin
 ACTIVE_DAYS = 7            # days: end of the 'active' window. The API refuses an open end ('invalid active: invalid to date', live 2026-12-29); a warning starting later is picked up on a later run. Unsourced, owner decision
-MAX_INDEX_PAGES = 40       # pages per run over all levels (100 features each); more than this RAISES (a cut list must never look complete)
+MAX_INDEX_PAGES = 120       # pages per run over all levels (100 features each); more than this RAISES (a cut list must never look complete)
 MAX_NEW_DOCS = 150         # new CAP files per run; the rest follow in the next runs (each file is read once, then cached by cap-docs.json)
 MAX_NEW_GEOMETRIES = 150   # new exact outlines per run; same rule
 TIME_BUDGET = 150          # seconds for this whole reader: the job is killed at 10 minutes, which would take every other feed with it
@@ -84,37 +85,52 @@ def _get(fetch, url, timeout, accept, secret=None):
             time.sleep(RETRY_PAUSE)
 
 
-def index_features(fetch, secret, now, deadline):
-    """Every warning feature active now or later (red, orange, yellow), deduplicated by feature id. Raises on any failed or cut page."""
-    sent = '%s/%s' % (capf._iso(now - timedelta(days=SENT_DAYS)), capf._iso(now))
+def sent_windows(now):
+    """Back-to-back sent intervals of SENT_WINDOW covering SENT_DAYS, newest first. The API refuses a sent range of 24 hours or more."""
+    start, end, out = now - timedelta(days=SENT_DAYS), now, []
+    while end > start:
+        out.append((max(start, end - SENT_WINDOW), end))
+        end = out[-1][0]
+    return out
+
+
+def index_features(fetch, secret, now, deadline, stats=None):
+    """Every warning feature active now or later (red, orange, yellow), deduplicated by feature id. Raises on any failed or cut page.
+    Per level (red first, so capped detail fetches serve red first; the index itself carries no level), every sent window in turn."""
     seen, out, pages = set(), [], 0
+    active = capf._iso(now) + '/' + capf._iso(now + timedelta(days=ACTIVE_DAYS))
+    per_window = {}
     for level in LEVELS:
-        page, total = 1, 1
-        while page <= total:
-            pages += 1
-            if pages > MAX_INDEX_PAGES:
-                raise ValueError('MeteoAlarm index larger than %d pages: incomplete' % MAX_INDEX_PAGES)
-            if time.monotonic() > deadline:
-                raise TimeoutError('MeteoAlarm index not read within the time budget')
-            # Spaces as %20 (not '+') and the interval '/' and ':' kept literal, as in the API's own examples: the first live run with
-            # urlencode's defaults ('4;+red;+Extreme', '%2F') got HTTP 400 (2026-12-29).
-            query = urllib.parse.urlencode({'datetime': sent, 'active': capf._iso(now) + '/' + capf._iso(now + timedelta(days=ACTIVE_DAYS)), 'awareness_level': level, 'page': page},
-                                           safe=':/', quote_via=urllib.parse.quote)
-            answer = _get(fetch, API + '?' + query, INDEX_TIMEOUT, 'application/geo+json, application/json', secret)
-            if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
-                raise ValueError('MeteoAlarm answer malformed')
-            meta = answer.get('metadata') or {}
-            total = meta.get('total_pages')
-            if not isinstance(total, int):
-                if answer['features']:
-                    raise ValueError('MeteoAlarm answer without total_pages: cannot tell whether the list is complete')
-                total = page
-            for f in answer['features']:
-                fid = isinstance(f, dict) and (f.get('id') or (f.get('properties') or {}).get('OBJECTID'))
-                if fid and fid not in seen:
-                    seen.add(fid)
-                    out.append(f)
-            page += 1
+        for w_start, w_end in sent_windows(now):
+            sent = '%s/%s' % (capf._iso(w_start), capf._iso(w_end))
+            page, total = 1, 1
+            while page <= total:
+                pages += 1
+                if pages > MAX_INDEX_PAGES:
+                    raise ValueError('MeteoAlarm index larger than %d pages: incomplete' % MAX_INDEX_PAGES)
+                if time.monotonic() > deadline:
+                    raise TimeoutError('MeteoAlarm index not read within the time budget')
+                # Spaces as %20 and the interval '/' and ':' literal, as in the API's own examples.
+                query = urllib.parse.urlencode({'datetime': sent, 'active': active, 'awareness_level': level, 'page': page},
+                                               safe=':/', quote_via=urllib.parse.quote)
+                answer = _get(fetch, API + '?' + query, INDEX_TIMEOUT, 'application/geo+json, application/json', secret)
+                if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
+                    raise ValueError('MeteoAlarm answer malformed')
+                meta = answer.get('metadata') or {}
+                total = meta.get('total_pages')
+                if not isinstance(total, int):
+                    if answer['features']:
+                        raise ValueError('MeteoAlarm answer without total_pages: cannot tell whether the list is complete')
+                    total = page
+                for f in answer['features']:
+                    fid = isinstance(f, dict) and (f.get('id') or (f.get('properties') or {}).get('OBJECTID'))
+                    if fid and fid not in seen:
+                        seen.add(fid)
+                        out.append(f)
+                        per_window[capf._iso(w_end)[5:13]] = per_window.get(capf._iso(w_end)[5:13], 0) + 1
+                page += 1
+    if stats is not None:
+        stats.update(index_requests=pages, per_window=per_window)
     return out
 
 
@@ -233,7 +249,8 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
         return None
     now = now or datetime.now(timezone.utc)
     deadline = time.monotonic() + TIME_BUDGET
-    features = [f for f in index_features(fetch, secret, now, deadline) if not (f.get('properties') or {}).get('supersededByAlertId')]
+    began, stats = time.monotonic(), {'cap_fail': 0, 'geo_fail': 0}
+    features = [f for f in index_features(fetch, secret, now, deadline, stats) if not (f.get('properties') or {}).get('supersededByAlertId')]
     by_alert, replaced = {}, set()
     for f in features:
         p = f.get('properties') or {}
@@ -257,6 +274,7 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
                 entry = {'t': time.time(), 'doc': parse_cap(_get(fetch, cap_url, DETAIL_TIMEOUT, 'application/cap+xml, application/xml, text/xml'))}
                 cache.docs['ma:cap:' + cap_url] = entry
             except Exception:
+                stats['cap_fail'] += 1
                 entry = None   # not cached: tried again next run
         if not entry:
             continue
@@ -279,6 +297,7 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
             try:
                 polys = [poly for g in _geometry_of(_get(fetch, geo_url, DETAIL_TIMEOUT, 'application/geo+json, application/json')) for poly in polygons_of(g)]
             except Exception:
+                stats['geo_fail'] += 1
                 polys = []
             if polys:   # an empty or odd answer is not cached, so it cannot hide the area for days
                 geo = cache.docs['ma:geo:' + geo_url] = {'t': time.time(), 'polys': polys}
@@ -289,4 +308,8 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
     for alert_id, d, feats in docs:
         if id(d) in keep:
             out.extend(to_alerts(alert_id, d, feats, now, polys_of))
+    # One log line per run (no token, public counts only): the evidence for SENT_DAYS and for whether the detail host answers from GitHub.
+    print('MeteoAlarm: %d index requests, %d features, %d warnings, CAP read %d (new %d, failed %d), outlines new %d (failed %d), budget left %d/%d, %.0fs; features by sent window end %s'
+          % (stats.get('index_requests', 0), len(features), len(by_alert), read, MAX_NEW_DOCS - budget['docs'], stats['cap_fail'],
+             MAX_NEW_GEOMETRIES - budget['geo'], stats['geo_fail'], budget['docs'], budget['geo'], time.monotonic() - began, stats.get('per_window', {})))
     return out
