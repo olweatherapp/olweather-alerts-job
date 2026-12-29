@@ -894,5 +894,141 @@ class CapFeedTests(unittest.TestCase):
         self.assertEqual(svc.hazard_kind('INMET', 'Onda de Calor'), 'heat')
         self.assertEqual(svc.hazard_kind('NWS', 'Winter Storm Warning'), 'winter')   # English unchanged
 
+
+import alerts_meteoalarm as ma   # noqa: E402
+import contextlib, io, urllib.parse   # noqa: E402
+MA = json.loads((FIX / 'meteoalarm_sample.json').read_text(encoding='utf-8'))   # SYNTHETIC, built from the public schema (see its _comment)
+MA_NOW = _dt(2026, 12, 29, 12, 0, tzinfo=_tz.utc)
+MA_TOKEN = 'test-token-not-real'
+
+
+class MeteoAlarmFetch:
+    """Answers the MeteoAlarm index from the synthetic fixture and records every call (url, auth)."""
+    def __init__(self, red=None, caps=None, fail=()):
+        self.red = MA['pages']['red'] if red is None else red
+        self.caps = MA['caps'] if caps is None else caps
+        self.fail, self.calls = fail, []
+
+    def __call__(self, url, timeout=40, accept='', auth=None):
+        self.calls.append((url, auth))
+        if any(url.startswith(f) for f in self.fail):
+            raise urllib.error.URLError('down')
+        if url.startswith(ma.API):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            assert q['datetime'] and q['active'].endswith('/'), q
+            if not q['awareness_level'].startswith('4;'):
+                return MA['pages']['other']
+            return self.red[int(q['page']) - 1]
+        if url in self.caps:
+            return self.caps[url]
+        if url in MA['geometries']:
+            return MA['geometries'][url]
+        raise urllib.error.HTTPError(url, 404, 'not found', {}, None)
+
+
+class MeteoAlarm(unittest.TestCase):
+    def run_reader(self, fetch, cache=None):
+        cache = cache or capf.CapDocCache(tempfile.mkdtemp())
+        with unittest.mock.patch.object(ma, 'RETRY_PAUSE', 0):
+            return ma.meteoalarm_alerts(fetch, cache, svc.polygons_of, MA_NOW, secret=MA_TOKEN), cache
+
+    def test_mapping_level_type_language_times_and_attribution(self):
+        out, _ = self.run_reader(MeteoAlarmFetch())
+        by = {a['id']: a for a in out}
+        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr'})   # DE skipped (own feed), PL superseded, IT expired
+        at, fr = by['meteoalarm:a-at'], by['meteoalarm:a-fr']
+        self.assertEqual((at['severity'], at['level'], at['kind'], at['event']), ('Extreme', 'red', 'thunder', 'Severe thunderstorm'))
+        self.assertEqual((at['onset'], at['ends'], at['issued']), ('2026-12-29T06:00:00Z', '2026-12-30T06:00:00Z', '2026-12-29T06:00:00Z'))
+        self.assertEqual(at['issuer'], 'MeteoAlarm / EUMETNET members · GeoSphere Austria')
+        self.assertTrue(at['verbatim'] and 'EUMETNET members' in at['credit'] and 'CC BY 4.0' in at['credit'])
+        self.assertEqual((at['source'], at['shape'], at['country']), ('MeteoAlarm', 'official', 'AT'))
+        # French + English blocks of one warning: one alert, English text, orange = Severe, wind
+        self.assertEqual((fr['severity'], fr['level'], fr['kind'], fr['event'], fr['lang']), ('Severe', 'orange', 'wind', 'Strong winds', 'en-GB'))
+
+    def test_bbox_is_never_drawn_the_exact_outline_is(self):
+        out, _ = self.run_reader(MeteoAlarmFetch())
+        fr = next(a for a in out if a['id'] == 'meteoalarm:a-fr')
+        xs = [pt[0] for poly in fr['polygons'] for ring in poly for pt in ring]
+        self.assertTrue(xs and min(xs) >= 2.2 and max(xs) <= 2.5, xs)   # the linked outline (2.2-2.5), not the 2-4 degree bbox
+
+    def test_pagination_stops_at_total_pages_and_a_cut_index_raises(self):
+        fetch = MeteoAlarmFetch()
+        self.run_reader(fetch)
+        index = [u for u, _ in fetch.calls if u.startswith(ma.API)]
+        self.assertEqual(len(index), 4)   # red pages 1-2, orange 1, yellow 1
+        big = json.loads(json.dumps(MA['pages']['red'][0]))
+        big['metadata']['total_pages'] = ma.MAX_INDEX_PAGES + 5
+        with self.assertRaises(ValueError):
+            self.run_reader(MeteoAlarmFetch(red=[big] * (ma.MAX_INDEX_PAGES + 5)))
+
+    def test_token_only_to_the_api_host_and_never_in_an_error(self):
+        fetch = MeteoAlarmFetch()
+        self.run_reader(fetch)
+        for url, auth in fetch.calls:
+            self.assertEqual(auth, 'Bearer ' + MA_TOKEN if url.startswith(ma.API) else None, url)
+            self.assertNotIn(MA_TOKEN, url)
+        def leaky(url, timeout=40, accept='', auth=None):
+            raise ValueError('Invalid header value %r' % auth)
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_reader(leaky)
+        self.assertNotIn(MA_TOKEN, str(caught.exception))
+
+    def test_missing_token_skips_without_any_request(self):
+        calls = []
+        buf = io.StringIO()
+        with unittest.mock.patch.dict('os.environ', {'METEOALARM_TOKEN': '  '}), contextlib.redirect_stdout(buf):
+            self.assertIsNone(ma.meteoalarm_alerts(lambda *a, **k: calls.append(a), capf.CapDocCache(tempfile.mkdtemp()), svc.polygons_of, MA_NOW))
+        self.assertEqual(calls, [])
+        self.assertEqual(buf.getvalue(), 'MeteoAlarm: no token, skipped\n')
+
+    def test_expired_alert_is_dropped(self):
+        fetch = MeteoAlarmFetch()
+        out, _ = self.run_reader(fetch)
+        self.assertIn('https://storage.meteoalarm.org/api/warnings/a-it-old.xml', [u for u, _ in fetch.calls])   # read, then dropped as expired
+        self.assertNotIn('meteoalarm:a-it-old', [a['id'] for a in out])
+        for a in out:
+            self.assertGreater(a['ends'], '2026-12-29T12:00:00Z')
+
+    def test_empty_answer_is_a_real_all_clear_but_unreadable_details_are_a_failure(self):
+        empty = MA['pages']['other']
+        out, _ = self.run_reader(MeteoAlarmFetch(red=[empty]))
+        self.assertEqual(out, [])
+        with self.assertRaises(ValueError):
+            self.run_reader(MeteoAlarmFetch(caps={}))   # features exist but no CAP file could be read
+        with self.assertRaises(RuntimeError):
+            self.run_reader(MeteoAlarmFetch(fail=(ma.API,)))   # index down (retried once) = failure
+
+    def test_cap_files_and_outlines_are_read_once_then_cached(self):
+        out1, cache = self.run_reader(MeteoAlarmFetch())
+        fetch = MeteoAlarmFetch()
+        out2, _ = self.run_reader(fetch, cache)
+        self.assertEqual(out1, out2)
+        self.assertEqual([u for u, _ in fetch.calls if not u.startswith(ma.API)], [])
+
+    def test_attribution_survives_the_compact_file(self):
+        out, _ = self.run_reader(MeteoAlarmFetch())
+        item = next(a for a in build.compact({'alerts': out, 'sources': {}})['alerts'] if a['id'] == 'meteoalarm:a-at')
+        self.assertTrue(item['issuer'].startswith('MeteoAlarm / EUMETNET members'))
+        self.assertEqual((item['credit'], item['licence'], item['issued']), (ma.CREDIT, ma.LICENCE, '2026-12-29T06:00:00Z'))
+
+    def test_flag_off_by_default_no_request_and_no_source_entry(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict('os.environ', {'METEOALARM_TOKEN': MA_TOKEN}), \
+                unittest.mock.patch.object(ma, 'meteoalarm_alerts') as reader:
+            os_env = __import__('os').environ
+            os_env.pop('METEOALARM_ENABLED', None)
+            _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+            reader.assert_not_called()
+            self.assertNotIn('MeteoAlarm', sources)
+            os_env['METEOALARM_ENABLED'] = '1'
+            reader.return_value = None   # enabled, no token: still no entry
+            _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+            self.assertNotIn('MeteoAlarm', sources)
+            reader.return_value = [{'shape': 'official', 'source': 'MeteoAlarm'}]
+            alerts, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+            self.assertEqual(sources['MeteoAlarm'], {'ok': True, 'count': 1, 'ownShape': 1})
+            reader.side_effect = RuntimeError('down')
+            _, sources = svc.AlertsService(pathlib.Path(tmp), fetch=fake_fetch())._collect()
+            self.assertFalse(sources['MeteoAlarm']['ok'])
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
