@@ -479,6 +479,7 @@ def _get_json_inner(url, timeout, accept, auth=None):
     deadline = time.monotonic() + timeout
     with urllib.request.urlopen(req, timeout=timeout) as response:
         headers = {k.lower(): v for k, v in response.headers.items()}
+        status = getattr(response, 'status', None)
         chunks, size = [], 0
         while size <= limit:
             if time.monotonic() > deadline:
@@ -498,7 +499,12 @@ def _get_json_inner(url, timeout, accept, auth=None):
         headers.pop('content-encoding', None)
     if accept == de_ie.RAW_ACCEPT:
         return {'body': raw, 'headers': headers}   # the German and Irish feeds need the bytes and the file's own date headers
-    return raw.decode('utf-8', 'replace') if 'xml' in accept else json.loads(raw)
+    if 'xml' in accept:
+        return raw.decode('utf-8', 'replace')
+    try:
+        return json.loads(raw)
+    except ValueError:   # say what came back (status, size, first bytes), not only 'Expecting value'
+        raise ValueError('not JSON (HTTP %s, %d bytes, %s): %r' % (status, len(raw), headers.get('content-type', '?'), raw[:120])) from None
 
 
 class AlertsService:

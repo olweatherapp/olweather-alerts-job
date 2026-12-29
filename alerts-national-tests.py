@@ -376,6 +376,22 @@ class Dwd(unittest.TestCase):
             svc.de_ie._read_zip(buffer.getvalue())
 
 
+class FetchErrors(unittest.TestCase):
+    def test_a_reply_that_is_not_json_names_its_status_and_first_bytes(self):
+        # Live MeteoAlarm test run 2026-12-29 logged only 'Expecting value: line 1 column 1 (char 0)': no status, no body.
+        class Reply:
+            status, headers = 200, {'Content-Type': 'text/html'}
+            def __init__(self): self.parts = [b'<html>maintenance</html>']
+            def read1(self, n): return self.parts.pop() if self.parts else b''
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with unittest.mock.patch('urllib.request.urlopen', lambda req, timeout=0: Reply()):
+            with self.assertRaises(ValueError) as caught:
+                svc._get_json_inner('https://example.invalid/x', 5, 'application/json')
+        self.assertIn('HTTP 200', str(caught.exception))
+        self.assertIn('maintenance', str(caught.exception))
+
+
 class MetEireann(unittest.TestCase):
     """Ireland (Met Eireann). Real answers of 2026-11-30 about 15:05 UTC and synthetic cases, labelled as such."""
 
