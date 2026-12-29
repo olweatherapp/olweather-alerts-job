@@ -195,7 +195,7 @@ def _geometry_of(answer):
 
 def to_alerts(alert_id, doc, features, now, polys_of):
     """One CAP file + its features -> job alerts. <info> blocks that only translate each other (same level, type, times and area codes) become one
-    alert (English text when present, else the first); a block with a different level, type, time or area is its own alert. Green (level 1) is
+    alert (the country's own language first, see below); a block with a different level, type, time or area is its own alert. Green (level 1) is
     not a warning and is left out. polys_of(feature) gives a feature's exact outline; it is asked only for the chosen block's features."""
     groups = {}
     for i, info in enumerate(doc['infos']):
@@ -203,7 +203,9 @@ def to_alerts(alert_id, doc, features, now, polys_of):
             groups.setdefault((info['level'], info['type'], info['onset'], info['expires'], info['where']), []).append(i)
     out = []
     for (level, kind_code, _, _, _), members in groups.items():
-        pick = next((i for i in members if doc['infos'][i]['language'].lower().startswith('en')), members[0])
+        # The issuing country's own language first: the first non-English block, as published (Belgium, Switzerland, Finland and others publish
+        # several national languages; the first one in the file is taken). Only English published: English. The app offers Translate on the phone.
+        pick = next((i for i in members if not doc['infos'][i]['language'].lower().startswith('en')), members[0])
         info = doc['infos'][pick]
         end = capf._utc(info['expires'])
         if end is None or end <= now:
@@ -220,7 +222,7 @@ def to_alerts(alert_id, doc, features, now, polys_of):
             'urgency': info['urgency'] or 'Unknown', 'certainty': info['certainty'] or 'Unknown', 'onset': info['onset'], 'ends': info['expires'],
             'issued': doc.get('sent'), 'headline': info['headline'], 'area': info['area'], 'summary': text, 'instruction': info['instruction'],
             'url': URL, 'polygons': polys, 'zoneIds': [], 'zonesTotal': 0, 'point': None, 'shape': 'official' if polys else 'none',
-            'level': LEVEL_COLOUR.get(level), 'country': country, 'lang': info['language'] or None,
+            'level': LEVEL_COLOUR.get(level), 'country': country, 'lang': info['language'].split('-')[0].lower() or None,   # two-letter code, like DWD's 'de'/'en'
             'credit': CREDIT, 'geoCredit': None, 'licence': LICENCE, 'verbatim': True,
         })
     return out
