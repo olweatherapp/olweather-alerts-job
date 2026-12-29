@@ -105,6 +105,7 @@ def compact(state):
             item.update({
                 'event': a.get('event') or '', 'area': a.get('area') or '', 'summary': text, 'issuer': a.get('issuer') or '',
                 'issued': a.get('issued'), 'credit': a.get('credit'), 'geoCredit': a.get('geoCredit'), 'licence': a.get('licence'), 'verbatim': True,
+                **({'lang': a['lang']} if a.get('lang') else {}),   # two-letter language of the text as published (MeteoAlarm: the country's own)
             })
         alerts.append(item)
     # Each source says whether it was read this run, when, and whether its alerts are carried over from an earlier good run (stale).

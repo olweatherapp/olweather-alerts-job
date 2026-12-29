@@ -945,15 +945,15 @@ class MeteoAlarm(unittest.TestCase):
     def test_mapping_level_type_language_times_and_attribution(self):
         out, _ = self.run_reader(MeteoAlarmFetch())
         by = {a['id']: a for a in out}
-        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr', 'meteoalarm:a-es:1', 'meteoalarm:a-es:3'})   # DE skipped (own feed), PL superseded, IT expired
+        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr', 'meteoalarm:a-es:1', 'meteoalarm:a-es:3'})   # DE skipped (own feed), PL superseded, IT expired; ids keep the English block's number (unchanged since English-first)
         at, fr = by['meteoalarm:a-at'], by['meteoalarm:a-fr']
         self.assertEqual((at['severity'], at['level'], at['kind'], at['event']), ('Extreme', 'red', 'thunder', 'Severe thunderstorm'))
         self.assertEqual((at['onset'], at['ends'], at['issued']), ('2026-12-29T06:00:00Z', '2026-12-30T06:00:00Z', '2026-12-29T06:00:00Z'))
         self.assertEqual(at['issuer'], 'MeteoAlarm / EUMETNET members · GeoSphere Austria')
         self.assertTrue(at['verbatim'] and 'EUMETNET members' in at['credit'] and 'CC BY 4.0' in at['credit'])
         self.assertEqual((at['source'], at['shape'], at['country']), ('MeteoAlarm', 'official', 'AT'))
-        # French + English blocks of one warning: one alert, English text, orange = Severe, wind
-        self.assertEqual((fr['severity'], fr['level'], fr['kind'], fr['event'], fr['lang']), ('Severe', 'orange', 'wind', 'Strong winds', 'en-GB'))
+        # French + English blocks of one warning: one alert, the country's own (French) text, orange = Severe, wind
+        self.assertEqual((fr['severity'], fr['level'], fr['kind'], fr['lang']), ('Severe', 'orange', 'wind', 'fr'))
 
     def test_bbox_is_never_drawn_the_exact_outline_is(self):
         out, _ = self.run_reader(MeteoAlarmFetch())
@@ -965,13 +965,13 @@ class MeteoAlarm(unittest.TestCase):
         fetch = MeteoAlarmFetch()
         self.run_reader(fetch)
         urls = [u for u, _ in fetch.calls]
-        self.assertIn('https://storage.meteoalarm.org/api/features/g-fr.geojson', urls)
-        self.assertNotIn('https://storage.meteoalarm.org/api/features/g-fr-fr.geojson', urls)
+        self.assertIn('https://storage.meteoalarm.org/api/features/g-fr-fr.geojson', urls)   # French block (the country's own language)
+        self.assertNotIn('https://storage.meteoalarm.org/api/features/g-fr.geojson', urls)
 
     def test_translations_merge_but_two_regions_stay_two_alerts_with_line_breaks_kept(self):
         out, _ = self.run_reader(MeteoAlarmFetch())
         es = sorted((a for a in out if a['id'].startswith('meteoalarm:a-es')), key=lambda a: a['id'])
-        self.assertEqual([(a['area'], a['event'], a['severity'], a['kind']) for a in es], [('Madrid', 'Rain', 'Moderate', 'flood'), ('Valencia', 'Rain', 'Moderate', 'flood')])
+        self.assertEqual([(a['area'], a['event'], a['severity'], a['kind']) for a in es], [('Madrid', 'Lluvias', 'Moderate', 'flood'), ('Valencia', 'Lluvias', 'Moderate', 'flood')])
         self.assertEqual([round(a['polygons'][0][0][0][0]) for a in es], [-4, -1])
         self.assertEqual(es[0]['summary'], 'Line one.\nLine two.')   # headline equals the event, so only the description; its line break is kept
 
@@ -1195,6 +1195,12 @@ class MeteoAlarmAtom(unittest.TestCase):
     def test_expired_warning_is_dropped(self):
         alerts, _ = self.run_atom(AtomFetch(), now=_dt(2026, 12, 31, 1, 0, tzinfo=_tz.utc))
         self.assertEqual(alerts, [])
+
+    def test_real_france_warning_shows_in_french_first_and_carries_its_language(self):
+        a = self.run_atom(AtomFetch())[0][0]
+        self.assertEqual((a['event'], a['lang']), ('Vigilance jaune inondations', 'fr'))   # the CAP file has fr-FR and en-GB blocks
+        item = build.compact({'alerts': [a]})['alerts'][0]
+        self.assertEqual((item['event'], item['lang']), ('Vigilance jaune inondations', 'fr'))
 
     def test_bundled_areas_file_is_complete_and_licensed(self):
         areas = ma.areas()
