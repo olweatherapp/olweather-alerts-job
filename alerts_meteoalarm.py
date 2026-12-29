@@ -14,7 +14,7 @@ Countries with their own national feed in this job (DE DWD, IE Met Eireann, SE S
 Nothing is guessed: a failed or incomplete index, or an index whose CAP files could not be read at all, raises (the source is unavailable,
 never "no warnings").
 """
-import os, re, time, urllib.error, urllib.parse
+import html, os, re, time, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import alerts_cap_feeds as capf
@@ -27,8 +27,7 @@ LICENCE = 'https://creativecommons.org/licenses/by/4.0/'
 URL = 'https://meteoalarm.org/'
 # Self-prompt rows (owner rule 2026-12-22). All limits below: WHERE this file, feeds meteoalarm_alerts -> alerts_service._collect -> both KV files;
 # WHO: website Earth-Lens and app map users in Europe once the flag is on. STATUS: unsourced, owner decision (no MeteoAlarm rate limit is published).
-TOKEN_HOSTS = {'api.meteoalarm.org'}            # the token is sent to these hosts only. storage.meteoalarm.org (CAP + outlines) gets no token: unverified whether it needs one
-DETAIL_HOSTS = {'storage.meteoalarm.org'}       # CAP files and outlines are fetched only from here (no other host, so no redirect of the job to anywhere else)
+DETAIL_HOSTS = {'storage.meteoalarm.org'}       # CAP files and outlines are fetched only from here, WITHOUT the token (unverified whether storage needs one)
 LEVELS = ('4; red; Extreme', '3; orange; Severe', '2; yellow; Moderate')   # values as listed in /edr/v1/collections/warnings; red first so capped detail fetches serve red first. Green (1) is not a warning and is not asked for
 SENT_DAYS = 14             # days: the required 'datetime' (sent) window. A warning sent earlier and still active would be missed; unsourced, owner decision
 MAX_INDEX_PAGES = 40       # pages per run over all levels (100 features each); more than this RAISES (a cut list must never look complete)
@@ -93,7 +92,11 @@ def index_features(fetch, secret, now, deadline):
             if not isinstance(answer, dict) or not isinstance(answer.get('features'), list):
                 raise ValueError('MeteoAlarm answer malformed')
             meta = answer.get('metadata') or {}
-            total = meta.get('total_pages') if isinstance(meta.get('total_pages'), int) else page   # shortcut: no total_pages = one page; switch to a 'next' link if the API ever omits it
+            total = meta.get('total_pages')
+            if not isinstance(total, int):
+                if answer['features']:
+                    raise ValueError('MeteoAlarm answer without total_pages: cannot tell whether the list is complete')
+                total = page
             for f in answer['features']:
                 fid = isinstance(f, dict) and (f.get('id') or (f.get('properties') or {}).get('OBJECTID'))
                 if fid and fid not in seen:
@@ -119,27 +122,47 @@ def _params(block):
     return out
 
 
-def parse_cap(text):
-    """CAP 1.2 file with the MeteoAlarm profile -> head fields + one entry per <info> (in file order, which is the features' indexInfo)."""
-    text = str(text or '')
-    if '<alert' not in text or '<!DOCTYPE' in text or '<!ENTITY' in text:
+def _raw(block, name):
+    """Text of one CAP element with its line breaks kept (verbatim fields); other whitespace runs become one space."""
+    m = re.search(r'<(?:cap:)?' + name + r'>(.*?)</(?:cap:)?' + name + '>', block, re.S)
+    if not m:
         return None
+    value = html.unescape(re.sub(r'<!\[CDATA\[|\]\]>', '', m.group(1)))
+    lines = [re.sub(r'[ \t\r\f\v]+', ' ', line).strip() for line in value.split('\n')]
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip() or None
+
+
+def parse_cap(text):
+    """CAP 1.2 file with the MeteoAlarm profile -> head fields + one entry per <info> (in file order, which is the features' indexInfo).
+    Raises for anything that is not a CAP alert (an HTML error page with a 200, a cut file), so it is never cached; None for a non-Actual alert."""
+    text = str(text or '')
+    if '<!DOCTYPE' in text or '<!ENTITY' in text:
+        raise ValueError('MeteoAlarm CAP: DOCTYPE and ENTITY are not accepted')
+    if not re.search(r'<(?:cap:)?alert[\s>]', text):
+        raise ValueError('MeteoAlarm CAP: not a CAP alert')
+    blocks = re.findall(r'<(?:cap:)?info>(.*?)</(?:cap:)?info>', text, re.S)
+    if not blocks:
+        raise ValueError('MeteoAlarm CAP: alert without <info>')
     head = re.split(r'<(?:cap:)?info>', text, 1)[0]
     if capf._text(head, 'status') != 'Actual':
         return None
     refs = [r.split(',')[1] for r in (capf._text(head, 'references') or '').split() if len(r.split(',')) >= 2]
     infos = []
-    for block in re.findall(r'<(?:cap:)?info>(.*?)</(?:cap:)?info>', text, re.S):
+    for block in blocks:
         p = _params(block)
-        areas = [a for a in (capf._text(b, 'areaDesc') for b in re.findall(r'<(?:cap:)?area>(.*?)</(?:cap:)?area>', block, re.S)) if a]
+        area_blocks = re.findall(r'<(?:cap:)?area>(.*?)</(?:cap:)?area>', block, re.S)
+        areas = [a for a in (capf._text(b, 'areaDesc') for b in area_blocks) if a]
+        # language-neutral key of the warned area: translations share it, a block for another region does not
+        where = sorted(set(re.findall(r'<(?:cap:)?value>([^<]*)</(?:cap:)?value>', ''.join(re.findall(r'<(?:cap:)?geocode>.*?</(?:cap:)?geocode>', block, re.S))))
+                       | {capf._text(b, 'polygon') or '' for b in area_blocks})
         onset = capf._utc(capf._text(block, 'onset')) or capf._utc(capf._text(block, 'effective')) or capf._utc(capf._text(head, 'sent'))
         infos.append({
             'language': capf._text(block, 'language') or '', 'event': capf._text(block, 'event'), 'severity': capf._text(block, 'severity'),
             'urgency': capf._text(block, 'urgency'), 'certainty': capf._text(block, 'certainty'), 'onset': capf._iso(onset),
             'expires': capf._iso(capf._utc(capf._text(block, 'expires'))), 'headline': capf._text(block, 'headline'),
-            'description': capf._text(block, 'description'), 'instruction': capf._text(block, 'instruction'), 'sender': capf._text(block, 'senderName'),
+            'description': _raw(block, 'description'), 'instruction': _raw(block, 'instruction'), 'sender': capf._text(block, 'senderName'),
             'level': (p.get('awareness_level') or '').split(';')[0].strip(), 'type': (p.get('awareness_type') or '').split(';')[0].strip(),
-            'area': ', '.join(dict.fromkeys(areas)),
+            'area': ', '.join(dict.fromkeys(areas)), 'where': '|'.join(where),
         })
     return {'identifier': capf._text(head, 'identifier'), 'sent': capf._iso(capf._utc(capf._text(head, 'sent'))), 'msgType': capf._text(head, 'msgType'),
             'references': refs, 'infos': infos}
@@ -156,26 +179,25 @@ def _geometry_of(answer):
     return [answer] if answer.get('type') in ('Polygon', 'MultiPolygon') else []
 
 
-def to_alerts(alert_id, doc, features, now):
-    """One CAP file + its features -> job alerts. <info> blocks that only translate each other become one alert (English text when present,
-    else the first); blocks with a different level, type or time become separate alerts."""
+def to_alerts(alert_id, doc, features, now, polys_of):
+    """One CAP file + its features -> job alerts. <info> blocks that only translate each other (same level, type, times and area codes) become one
+    alert (English text when present, else the first); a block with a different level, type, time or area is its own alert. Green (level 1) is
+    not a warning and is left out. polys_of(feature) gives a feature's exact outline; it is asked only for the chosen block's features."""
     groups = {}
     for i, info in enumerate(doc['infos']):
-        groups.setdefault((info['level'], info['type'], info['onset'], info['expires']), []).append(i)
+        if info['level'] != '1':
+            groups.setdefault((info['level'], info['type'], info['onset'], info['expires'], info['where']), []).append(i)
     out = []
-    for (level, kind_code, _, _), members in groups.items():
+    for (level, kind_code, _, _, _), members in groups.items():
         pick = next((i for i in members if doc['infos'][i]['language'].lower().startswith('en')), members[0])
         info = doc['infos'][pick]
         end = capf._utc(info['expires'])
         if end is None or end <= now:
             continue   # expired (or open-ended without an end, which a MeteoAlarm warning must not be): dropped
-        polys = []
-        for f in features:
-            if (f.get('properties') or {}).get('indexInfo', 0) == pick:
-                polys.extend(f.get('_polys') or [])
+        polys = [poly for f in features if (f.get('properties') or {}).get('indexInfo', 0) == pick for poly in polys_of(f)]
         sender = info['sender']
         kind, name = TYPES.get(kind_code, ('other', None))
-        text = ' '.join(x for x in (info['headline'], info['description']) if x and x != info['event'])
+        text = '\n\n'.join(x for x in (info['headline'], info['description']) if x and x != info['event'])
         country = (features[0].get('properties') or {}).get('countryCode') if features else None
         out.append({
             'id': 'meteoalarm:' + alert_id + ('' if len(groups) == 1 else ':%d' % pick), 'source': SOURCE,
@@ -207,8 +229,9 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
         codes = set(re.findall(r'[A-Z]{2}', str(p.get('countryCode') or '')))
         if p.get('alertId') and not (codes and codes <= SKIP_COUNTRIES):   # several codes: skipped only when every one has its own feed
             by_alert.setdefault(p['alertId'], []).append(f)
-    new_docs = new_geo = read = 0
-    docs = []
+    budget = {'docs': MAX_NEW_DOCS, 'geo': MAX_NEW_GEOMETRIES}
+    # 1. CAP files (each read once, then cached)
+    read, docs = 0, []
     for alert_id, feats in by_alert.items():
         if alert_id in replaced:
             continue
@@ -216,42 +239,42 @@ def meteoalarm_alerts(fetch, cache, polygons_of, now=None, secret=None):
         if not cap_url:
             continue
         entry = cache.docs.get('ma:cap:' + cap_url)
-        if entry is None and new_docs < MAX_NEW_DOCS and time.monotonic() < deadline:
-            new_docs += 1
+        if entry is None and budget['docs'] > 0 and time.monotonic() < deadline:
+            budget['docs'] -= 1
             try:
                 entry = {'t': time.time(), 'doc': parse_cap(_get(fetch, cap_url, DETAIL_TIMEOUT, 'application/cap+xml, application/xml, text/xml'))}
                 cache.docs['ma:cap:' + cap_url] = entry
             except Exception:
-                entry = None   # tried again next run
+                entry = None   # not cached: tried again next run
         if not entry:
             continue
         read += 1
-        if not entry.get('doc'):
-            continue
-        for f in feats:
-            p = f.get('properties') or {}
-            if p.get('geometryType') == 'exact':
-                f['_polys'] = [poly for g in _geometry_of(f.get('geometry')) for poly in polygons_of(g)]
-                continue
-            geo_url = _link(f, 'geometry')   # 'bbox' (never drawn) or 'no_geometry': the exact outline, when there is one
-            if not geo_url:
-                continue
-            geo = cache.docs.get('ma:geo:' + geo_url)
-            if geo is None and new_geo < MAX_NEW_GEOMETRIES and time.monotonic() < deadline:
-                new_geo += 1
-                try:
-                    answer = _get(fetch, geo_url, DETAIL_TIMEOUT, 'application/geo+json, application/json')
-                    geo = {'t': time.time(), 'polys': [poly for g in _geometry_of(answer) for poly in polygons_of(g)]}
-                    cache.docs['ma:geo:' + geo_url] = geo
-                except Exception:
-                    geo = None
-            f['_polys'] = (geo or {}).get('polys') or []
-        docs.append((alert_id, dict(entry['doc'], expires=max((i['expires'] or '' for i in entry['doc']['infos']), default=None) or None), feats))
+        if entry.get('doc'):
+            docs.append((alert_id, dict(entry['doc'], expires=max((i['expires'] or '' for i in entry['doc']['infos']), default=None) or None), feats))
     if by_alert and not read:
         raise ValueError('MeteoAlarm: no CAP file could be read')   # features but no details is a failure, never an all-clear
+
+    # 2. outlines, only for the warnings and language blocks that are kept
+    def polys_of(f):
+        if (f.get('properties') or {}).get('geometryType') == 'exact':
+            return [poly for g in _geometry_of(f.get('geometry')) for poly in polygons_of(g)]
+        geo_url = _link(f, 'geometry')   # 'bbox' (never drawn) or 'no_geometry': the exact outline, when there is one
+        if not geo_url:
+            return []
+        geo = cache.docs.get('ma:geo:' + geo_url)
+        if geo is None and budget['geo'] > 0 and time.monotonic() < deadline:
+            budget['geo'] -= 1
+            try:
+                polys = [poly for g in _geometry_of(_get(fetch, geo_url, DETAIL_TIMEOUT, 'application/geo+json, application/json')) for poly in polygons_of(g)]
+            except Exception:
+                polys = []
+            if polys:   # an empty or odd answer is not cached, so it cannot hide the area for days
+                geo = cache.docs['ma:geo:' + geo_url] = {'t': time.time(), 'polys': polys}
+        return (geo or {}).get('polys') or []
+
     keep = {id(d) for d in capf.current_docs([d for _, d, _ in docs], now)}   # cancellations, replaced (CAP <references>) and repeated files
     out = []
     for alert_id, d, feats in docs:
         if id(d) in keep:
-            out.extend(to_alerts(alert_id, d, feats, now))
+            out.extend(to_alerts(alert_id, d, feats, now, polys_of))
     return out

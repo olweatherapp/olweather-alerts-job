@@ -935,7 +935,7 @@ class MeteoAlarm(unittest.TestCase):
     def test_mapping_level_type_language_times_and_attribution(self):
         out, _ = self.run_reader(MeteoAlarmFetch())
         by = {a['id']: a for a in out}
-        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr'})   # DE skipped (own feed), PL superseded, IT expired
+        self.assertEqual(set(by), {'meteoalarm:a-at', 'meteoalarm:a-fr', 'meteoalarm:a-es:1', 'meteoalarm:a-es:3'})   # DE skipped (own feed), PL superseded, IT expired
         at, fr = by['meteoalarm:a-at'], by['meteoalarm:a-fr']
         self.assertEqual((at['severity'], at['level'], at['kind'], at['event']), ('Extreme', 'red', 'thunder', 'Severe thunderstorm'))
         self.assertEqual((at['onset'], at['ends'], at['issued']), ('2026-12-29T06:00:00Z', '2026-12-30T06:00:00Z', '2026-12-29T06:00:00Z'))
@@ -950,6 +950,58 @@ class MeteoAlarm(unittest.TestCase):
         fr = next(a for a in out if a['id'] == 'meteoalarm:a-fr')
         xs = [pt[0] for poly in fr['polygons'] for ring in poly for pt in ring]
         self.assertTrue(xs and min(xs) >= 2.2 and max(xs) <= 2.5, xs)   # the linked outline (2.2-2.5), not the 2-4 degree bbox
+
+    def test_only_the_chosen_language_blocks_outline_is_fetched(self):
+        fetch = MeteoAlarmFetch()
+        self.run_reader(fetch)
+        urls = [u for u, _ in fetch.calls]
+        self.assertIn('https://storage.meteoalarm.org/api/features/g-fr.geojson', urls)
+        self.assertNotIn('https://storage.meteoalarm.org/api/features/g-fr-fr.geojson', urls)
+
+    def test_translations_merge_but_two_regions_stay_two_alerts_with_line_breaks_kept(self):
+        out, _ = self.run_reader(MeteoAlarmFetch())
+        es = sorted((a for a in out if a['id'].startswith('meteoalarm:a-es')), key=lambda a: a['id'])
+        self.assertEqual([(a['area'], a['event'], a['severity'], a['kind']) for a in es], [('Madrid', 'Rain', 'Moderate', 'flood'), ('Valencia', 'Rain', 'Moderate', 'flood')])
+        self.assertEqual([round(a['polygons'][0][0][0][0]) for a in es], [-4, -1])
+        self.assertEqual(es[0]['summary'], 'Line one.\nLine two.')   # headline equals the event, so only the description; its line break is kept
+
+    def test_html_or_cut_bodies_raise_and_are_never_cached_cap_prefix_accepted(self):
+        for body in ('<html><body>Service unavailable</body></html>', '<alert xmlns="x"><identifier>a</identifier>'):
+            with self.assertRaises(ValueError):
+                ma.parse_cap(body)
+        caps = {u: '<html>maintenance</html>' for u in MA['caps']}
+        with self.assertRaises(ValueError):
+            self.run_reader(MeteoAlarmFetch(caps=caps))   # every CAP answer is HTML: a failure, not an all-clear
+        _, cache = self.run_reader(MeteoAlarmFetch(caps=dict(MA['caps'], **{'https://storage.meteoalarm.org/api/warnings/a-fr.xml': '<html/>'})))
+        self.assertNotIn('ma:cap:https://storage.meteoalarm.org/api/warnings/a-fr.xml', cache.docs)
+        prefixed = MA['caps']['https://storage.meteoalarm.org/api/warnings/a-at.xml'].replace('<alert xmlns=', '<cap:alert xmlns:cap=').replace('</alert>', '</cap:alert>')
+        self.assertEqual(ma.parse_cap(prefixed)['infos'][0]['level'], '4')
+        green = prefixed.replace('4; red; Extreme', '1; green; Minor')
+        self.assertEqual(ma.to_alerts('g', ma.parse_cap(green), [], MA_NOW, lambda f: []), [])   # green is not a warning
+
+    def test_answer_without_total_pages_raises(self):
+        page = json.loads(json.dumps(MA['pages']['red'][0]))
+        del page['metadata']
+        with self.assertRaises(ValueError):
+            self.run_reader(MeteoAlarmFetch(red=[page]))
+
+    def test_real_fetch_sends_the_token_as_an_unredirected_header_only(self):
+        seen = {}
+        class Answer:
+            headers = {'content-type': 'application/json'}
+            chunks = [b'{}', b'']
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read1(self, n): return self.chunks.pop(0)
+        def urlopen(req, timeout=None):
+            seen['req'] = req
+            return Answer()
+        with unittest.mock.patch.object(svc.urllib.request, 'urlopen', urlopen):
+            self.assertEqual(svc._get_json(ma.API, 5, 'application/json', auth='Bearer x'), {})
+        req = seen['req']
+        self.assertEqual(req.unredirected_hdrs.get('Authorization'), 'Bearer x')
+        self.assertNotIn('Authorization', req.headers)
+        self.assertEqual(req.full_url, ma.API)   # nothing secret in the URL
 
     def test_pagination_stops_at_total_pages_and_a_cut_index_raises(self):
         fetch = MeteoAlarmFetch()
